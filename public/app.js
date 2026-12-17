@@ -32,7 +32,6 @@ window.addEventListener("storage", (e) => {
 });
 const pages = {
   Home: "house",
-  Dashboard: "chart-no-axes-combined",
   Tracing: "workflow",
   Sessions: "messages-square",
 };
@@ -239,7 +238,7 @@ function render() {
   $("section").innerHTML =
     `<div class="heading"><h1>${page === "Home" ? "Project overview" : page}</h1><div class="fill"></div><label class="range">${icon("calendar-days")}<select id="days">${[1, 7, 30, 90].map((d) => `<option value="${d}" ${d === days ? "selected" : ""}>Last ${d === 1 ? "24 hours" : d + " days"}</option>`).join("")}</select>${icon("chevron-down")}</label>${button("refresh", "", "refresh-cw", "outline square", "Refresh")}</div>
   ${limited ? "<p>Showing the latest 5,000 traces in this range.</p>" : ""}
-  ${["Home", "Dashboard"].includes(page) ? overview() : filters()}
+  ${page === "Home" ? overview() : filters()}
   <div id="results"></div>`;
   results();
 }
@@ -345,19 +344,6 @@ const badge = (s) => `<span class="badge ${s}">${s}</span>`;
 function results() {
   const home = page === "Home",
     sessions = page === "Sessions";
-  if (page === "Dashboard") {
-    const models = Map.groupBy(rows, (x) => x.model || "Unknown");
-    $("#results").innerHTML = table(
-      "Model usage",
-      ["Model", "Traces", "Tokens", "Avg. latency", "Cost", "Errors"],
-      Array.from(
-        models,
-        ([m, a]) =>
-          `<tr><td>${esc(m)}</td><td>${num(a.length)}</td><td>${num(sum(a, "tokens"))}</td><td>${time(value(a, 2))}</td><td>${money(sum(a, "cost"))}</td><td>${a.filter((r) => r.status === "error").length}</td></tr>`,
-      ).join(""),
-    );
-    return icons();
-  }
   let list = rows.filter(
     (r) =>
       (!selectedSession || r.sessionId === selectedSession) &&
@@ -582,6 +568,9 @@ document.addEventListener("click", async (e) => {
         ),
       );
   }
+});
+modal.addEventListener("click", (e) => {
+  if (e.target === modal) modal.close();
 });
 modal.addEventListener("close", () => document.body.append($("#toast")));
 document.onkeydown = (e) => {

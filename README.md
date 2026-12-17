@@ -2,7 +2,7 @@
 
 Lightweight AI observability in one Node.js process. No build step, external asset requests, or separate database service required.
 
-SpanMint has four views. **Home** summarizes recent activity, **Dashboard** breaks down model usage, **Tracing** lets you inspect individual spans, and **Sessions** groups related calls. Use the theme switch in the top right to choose light or dark mode.
+SpanMint has three views. **Home** summarizes recent activity, **Tracing** lets you inspect individual spans, and **Sessions** groups related calls. Use the theme switch in the top right to choose light or dark mode.
 
 ## Run locally
 
@@ -81,7 +81,7 @@ curl -X POST http://127.0.0.1:3000/api/traces \
 
 Only name is required. Supply an ISO 8601 timestamp in `timestamp` or use server receipt time. Status accepts `success` and `error`. Provide cost in USD. Missing numeric metrics default to zero. Reusing an ID replaces the trace in that project. The response contains the trace ID. SpanMint uses its own JSON format and does not implement OTLP or the Langfuse SDK protocol.
 
-Refresh **Home** to see recent activity. Click a metric to chart it. **Tracing** shows summary stats (total traces, success rate, P95 latency, total cost), search, `Name`/`Type`/`Trace Name` filters, quick toggles, manual entry, and span details. **Sessions** groups traces with a sessionId. **Dashboard** adds a model usage breakdown. Live views and totals use the latest 5,000 traces in the selected time window and display a notice when truncated.
+Refresh **Home** to see recent activity. Click a metric to chart it. **Tracing** shows summary stats (total traces, success rate, P95 latency, total cost), search, `Name`/`Type`/`Trace Name` filters, quick toggles, manual entry, and span details. **Sessions** groups traces with a sessionId. Live views and totals use the latest 5,000 traces in the selected time window and display a notice when truncated.
 
 ## Tests
 

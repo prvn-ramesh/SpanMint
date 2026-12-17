@@ -170,8 +170,8 @@ test("browser walkthrough", { skip: !process.env.BROWSER_TEST }, async (t) => {
   assert.equal(await page.locator("tbody tr").count(), 1);
   await page.click('[data-tr^="toggle:"]');
   assert.equal(await page.locator("tbody tr").count(), 2);
-  await click("Dashboard");
-  await page.waitForSelector("text=Model usage");
+  await click("Home");
+  await page.waitForSelector("text=Recent traces");
   await page.setViewportSize({ width: 390, height: 844 });
   assert.equal(
     await page.evaluate(() => document.documentElement.scrollWidth),
@@ -199,7 +199,7 @@ test(
     await toggle.waitFor();
     assert.equal(await scheme(), "dark");
     await toggle.click();
-    for (const view of ["Dashboard", "Tracing", "Sessions", "Home"]) {
+    for (const view of ["Tracing", "Sessions", "Home"]) {
       await page.click('[data-do="' + view + '"]');
       assert.equal(await scheme(), "light");
       if (view === "Tracing") {
