@@ -1,0 +1,427 @@
+import { createServer } from "node:http";
+import { readFileSync } from "node:fs";
+import { randomBytes, createHash, scrypt, timingSafeEqual } from "node:crypto";
+import { promisify } from "node:util";
+import { query, one, summarySQL } from "./db.js";
+
+const files = {
+  "/trace.js": ["public/trace.js", "text/javascript"],
+  "/trace.css": ["public/trace.css", "text/css"],
+  "/": ["public/index.html", "text/html"],
+  "/style.css": ["public/style.css", "text/css"],
+  "/app.js": ["public/app.js", "text/javascript"],
+  "/icons.js": [
+    "node_modules/lucide/dist/umd/lucide.min.js",
+    "text/javascript",
+  ],
+  "/inter.woff2": [
+    "node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2",
+    "font/woff2",
+  ],
+};
+for (const entry of Object.values(files)) entry[0] = readFileSync(entry[0]);
+const id = () => randomBytes(24).toString("hex");
+const hash = (value) => createHash("sha256").update(value).digest("hex");
+const day = 86400000;
+function check(ok, message = "Access denied", status = 403) {
+  if (!ok) throw Object.assign(Error(message), { status });
+}
+function field(value, max = 100) {
+  check(
+    typeof value === "string" && value.trim() && value.length <= max,
+    "Invalid or missing field",
+    400,
+  );
+  return value.trim();
+}
+function email(value) {
+  const address = field(value, 254).toLowerCase();
+  check(/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(address), "Invalid email", 400);
+  return address;
+}
+async function createTeam(uid, name, project) {
+  const team = id();
+  await query("INSERT INTO teams VALUES(?,?,?)", team, name, uid);
+  await query("INSERT INTO members VALUES(?,?,'Owner')", team, uid);
+  return (
+    await one(
+      "INSERT INTO projects VALUES(?,?,?) RETURNING id",
+      id(),
+      team,
+      project,
+    )
+  ).id;
+}
+async function ingest(req, b) {
+  const key = await one(
+    "SELECT project FROM keys WHERE token=?",
+    hash(req.headers.authorization?.match(/^Bearer (.+)$/)?.[1] || ""),
+  );
+  check(key, "Invalid API key", 401);
+  return saveTrace(key.project, b);
+}
+async function saveTrace(project, b) {
+  check(b && typeof b === "object", "Invalid trace", 400);
+  const ts = b.timestamp === undefined ? Date.now() : Date.parse(b.timestamp);
+  const duration = b.latencyMs ?? 0,
+    tokens = b.tokens ?? 0,
+    cost = b.cost ?? 0,
+    status = b.status ?? "success";
+  check(
+    Number.isFinite(ts) &&
+      [duration, tokens, cost].every((v) => Number.isFinite(v) && v >= 0) &&
+      Number.isSafeInteger(tokens) &&
+      ["success", "error"].includes(status),
+    "Invalid trace metrics",
+    400,
+  );
+  const trace = {
+    id: field(b.id ?? id(), 128),
+    name: field(b.name),
+    ts,
+    latencyMs: duration,
+    tokens,
+    cost,
+    status,
+  };
+  for (const k of ["userId", "sessionId", "model"])
+    trace[k] = b[k] ? field(b[k], 256) : "";
+  for (const key of ["type", "environment", "traceName"])
+    if (b[key]) trace[key] = field(b[key], 256);
+  if (b.tags) {
+    check(
+      Array.isArray(b.tags) && b.tags.length <= 50,
+      "Expected up to 50 tags",
+      400,
+    );
+    trace.tags = b.tags.map((tag) => field(tag));
+  }
+  for (const k of ["input", "output", "metadata", "spans"]) trace[k] = b[k];
+  check(!b.spans || Array.isArray(b.spans), "Expected spans array", 400);
+  await query(
+    "INSERT INTO traces VALUES(?,?,?,?) ON CONFLICT(project,id) DO UPDATE SET ts=excluded.ts,body=excluded.body",
+    project,
+    trace.id,
+    ts,
+    JSON.stringify(trace),
+  );
+  return { id: trace.id };
+}
+function compact(record) {
+  const item = {};
+  for (const k of [
+    "id",
+    "parentId",
+    "name",
+    "type",
+    "model",
+    "timestamp",
+    "latencyMs",
+    "tokens",
+    "cost",
+    "status",
+    "environment",
+    "startMs",
+  ])
+    if (["number", "string"].includes(typeof record[k])) item[k] = record[k];
+  for (const k of ["input", "output", "metadata"]) {
+    const v = record[k];
+    if (v != null)
+      item[k] = (typeof v === "string" ? v : JSON.stringify(v)).slice(
+        0,
+        k === "metadata" ? 1024 : 180,
+      );
+  }
+  return item;
+}
+async function tracePage(project, since) {
+  // Read bounded batches so full trace bodies don't accumulate in memory.
+  const traces = [],
+    until = Date.now();
+  let observations = 0,
+    ts = until + 1,
+    cursor = "";
+  while (true) {
+    const batch = await query(
+      "SELECT body FROM traces WHERE project=? AND ts BETWEEN ? AND ? AND (ts<? OR (ts=? AND id>?)) ORDER BY ts DESC,id LIMIT 64",
+      project,
+      since,
+      until,
+      ts,
+      ts,
+      cursor,
+    );
+    for (const row of batch) {
+      if (traces.length === 5000 || observations >= 20000)
+        return { traces, limited: true };
+      const r = JSON.parse(row.body);
+      const spans = (r.spans || [])
+        .filter((x) => x && typeof x === "object")
+        .map(compact);
+      traces.push({
+        ...compact(r),
+        ts: r.ts,
+        userId: r.userId,
+        sessionId: r.sessionId,
+        tags: r.tags,
+        traceName: r.traceName,
+        spans,
+      });
+      observations += 1 + spans.length;
+      cursor = r.id;
+      ts = r.ts;
+    }
+    if (batch.length < 64) return { traces, limited: false };
+  }
+}
+const attempts = new Map();
+async function api(req, res, path, b) {
+  if (path === "/api/traces") return ingest(req, b);
+  const token = hash(
+    req.headers.cookie?.match(/(?:^|; *)sm=([a-f0-9]+)/)?.[1] || "",
+  );
+  const cookie = (value, age) =>
+    res.setHeader(
+      "Set-Cookie",
+      "sm=" +
+        value +
+        "; Path=/; HttpOnly; SameSite=Lax; Max-Age=" +
+        age +
+        (process.env.SECURE_COOKIE === "true" ? "; Secure" : ""),
+    );
+  if (path === "/api/signup" || path === "/api/login") {
+    const ip = req.socket.remoteAddress;
+    const recent = (attempts.get(ip) || []).filter(
+      (t) => t > Date.now() - 60000,
+    );
+    check(recent.length < 30, "Try again in a minute", 429);
+    attempts.set(ip, [...recent, Date.now()]);
+    const address = email(b.email);
+    check(
+      typeof b.password === "string" &&
+        b.password.length >= 8 &&
+        b.password.length <= 256,
+      "Use 8–256 password characters",
+      400,
+    );
+    let user = await one("SELECT * FROM users WHERE email=?", address);
+    const uid = user?.id || id();
+    const digest = await promisify(scrypt)(b.password, uid, 64);
+    if (path === "/api/signup") {
+      check(!user, "Account already exists", 409);
+      const name = field(b.name);
+      await query(
+        "INSERT INTO users VALUES(?,?,?,?)",
+        uid,
+        address,
+        name,
+        digest.toString("hex"),
+      );
+      if (!b.invite) await createTeam(uid, name + "'s team", "Default project");
+    } else
+      check(
+        user && timingSafeEqual(digest, Buffer.from(user.password, "hex")),
+        "Incorrect email or password",
+        401,
+      );
+    const session = id();
+    await query("DELETE FROM logins WHERE expires<=?", Date.now());
+    await query(
+      "INSERT INTO logins VALUES(?,?,?)",
+      hash(session),
+      uid,
+      Date.now() + 7 * day,
+    );
+    cookie(session, 604800);
+    return {};
+  }
+  if (path === "/api/logout") {
+    await query("DELETE FROM logins WHERE token=?", token);
+    cookie("", 0);
+    return {};
+  }
+  const user = await one(
+    "SELECT id,email,name FROM users JOIN logins ON uid=id WHERE token=? AND expires>?",
+    token,
+    Date.now(),
+  );
+  if (path === "/api/state" && !user) return {};
+  check(user, "Sign in to continue", 401);
+  const uid = user.id;
+  if (path === "/api/accept") {
+    const inv = await one(
+      "DELETE FROM invites WHERE token=? AND email=? AND expires>? RETURNING *",
+      hash(field(b.invite)),
+      user.email,
+      Date.now(),
+    );
+    check(inv, "Invite expired, already used or issued to a different email");
+    await query(
+      "INSERT INTO members VALUES(?,?,?) ON CONFLICT DO NOTHING",
+      inv.team,
+      uid,
+      inv.role,
+    );
+    return one("SELECT id FROM projects WHERE team=?", inv.team);
+  }
+  if (path === "/api/team")
+    return { id: await createTeam(uid, field(b.name), field(b.project)) };
+  const projects = await query(
+    "SELECT p.id,p.name,p.team,t.name AS org,m.role FROM projects p JOIN teams t ON p.team=t.id JOIN members m ON m.team=p.team WHERE m.uid=? ORDER BY t.name,p.name,p.id",
+    uid,
+  );
+  if (path === "/api/state") return { user, projects };
+  const p = projects.find((x) => x.id === b.project);
+  check(p);
+  if (path === "/api/detail") {
+    const row = await one(
+      "SELECT body FROM traces WHERE project=? AND id=?",
+      p.id,
+      field(b.id, 128),
+    );
+    check(row, "Trace not found", 404);
+    return JSON.parse(row.body);
+  }
+  if (path === "/api/data") {
+    const since =
+      Date.now() - ([1, 7, 30, 90].includes(b.days) ? b.days : 7) * day;
+    if (b.observations) return tracePage(p.id, since);
+    const rows = await query(
+      "SELECT " +
+        summarySQL +
+        " AS body FROM traces WHERE project=? AND ts BETWEEN ? AND ? ORDER BY ts DESC LIMIT 5001",
+      p.id,
+      since,
+      Date.now(),
+    );
+    return {
+      traces: rows.slice(0, 5000).map((r) => JSON.parse(r.body)),
+      limited: rows.length > 5000,
+    };
+  }
+  if (path === "/api/add") {
+    check(p.role !== "Viewer");
+    return saveTrace(p.id, b.trace);
+  }
+  const admin = ["Owner", "Admin"].includes(p.role);
+  if (path === "/api/members")
+    return query(
+      "SELECT id,name,email,role FROM members JOIN users ON uid=id WHERE team=? ORDER BY name",
+      p.team,
+    );
+  check(admin);
+  switch (path) {
+    case "/api/project":
+      return one(
+        "INSERT INTO projects VALUES(?,?,?) RETURNING id",
+        id(),
+        p.team,
+        field(b.name),
+      );
+    case "/api/keys":
+      return query("SELECT id,label FROM keys WHERE project=?", p.id);
+    case "/api/key": {
+      const secret = "sm_" + id();
+      await query(
+        "INSERT INTO keys VALUES(?,?,?,?)",
+        id(),
+        p.id,
+        hash(secret),
+        field(b.name),
+      );
+      return { secret };
+    }
+    case "/api/revoke":
+      await query(
+        "DELETE FROM keys WHERE project=? AND id=?",
+        p.id,
+        field(b.id),
+      );
+      return {};
+    case "/api/invite": {
+      const address = email(b.email),
+        invite = id();
+      check(["Viewer", "Member", "Admin"].includes(b.role));
+      check(
+        !(await one(
+          "SELECT uid FROM members JOIN users ON uid=id WHERE team=? AND email=?",
+          p.team,
+          address,
+        )),
+        "Already a member",
+        409,
+      );
+      await query(
+        "INSERT INTO invites VALUES(?,?,?,?,?) ON CONFLICT(team,email) DO UPDATE SET token=excluded.token,role=excluded.role,expires=excluded.expires",
+        hash(invite),
+        p.team,
+        address,
+        b.role,
+        Date.now() + 7 * day,
+      );
+      return { invite };
+    }
+    case "/api/role":
+      check(
+        ["Viewer", "Member", "Admin", "Remove"].includes(b.role) &&
+          b.id !== uid,
+      );
+      if (b.role === "Remove")
+        await query(
+          "DELETE FROM members WHERE team=? AND uid=? AND role!='Owner'",
+          p.team,
+          field(b.id),
+        );
+      else
+        await query(
+          "UPDATE members SET role=? WHERE team=? AND uid=? AND role!='Owner'",
+          b.role,
+          p.team,
+          field(b.id),
+        );
+      return {};
+    default:
+      check(false, "Unknown endpoint", 404);
+  }
+}
+createServer(async (req, res) => {
+  res.setHeader(
+    "Content-Security-Policy",
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+  );
+  res.setHeader("Cache-Control", "no-store");
+  const path = req.url.split("?")[0];
+  if (Object.hasOwn(files, path)) {
+    const [data, type] = files[path];
+    res.writeHead(200, { "Content-Type": type });
+    return res.end(data);
+  }
+  res.setHeader("Content-Type", "application/json");
+  try {
+    check(
+      req.method === "POST" &&
+        req.headers["content-type"]?.split(";")[0] === "application/json",
+      "Expected JSON POST",
+      400,
+    );
+    let body = "";
+    req.setEncoding("utf8");
+    for await (const chunk of req) {
+      body += chunk;
+      check(body.length <= 262144, "Payload too large", 413);
+    }
+    const data = JSON.parse(body);
+    check(data && typeof data === "object", "Invalid body", 400);
+    res.end(JSON.stringify(await api(req, res, path, data)));
+  } catch (e) {
+    res.statusCode = e.status || (e instanceof SyntaxError ? 400 : 500);
+    if (res.statusCode === 500) console.error(e);
+    res.end(JSON.stringify({ error: e.status ? e.message : "Request failed" }));
+  }
+}).listen(
+  Number(process.env.PORT || 3000),
+  process.env.HOST || "127.0.0.1",
+  function () {
+    console.log("SpanMint listening on port", this.address().port);
+  },
+);

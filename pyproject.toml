@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spanmint"
+version = "0.1.0"
+description = "Send AI traces and timed spans to a self-hosted SpanMint server"
+readme = "python/README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+keywords = ["tracing", "observability", "llm"]
+classifiers = ["Programming Language :: Python :: 3 :: Only", "Operating System :: OS Independent"]
+
+[project.urls]
+Repository = "https://github.com/prvn-ramesh/SpanMint"
+Issues = "https://github.com/prvn-ramesh/SpanMint/issues"
+
+[tool.setuptools]
+packages = ["spanmint"]
+package-dir = {"" = "python"}
