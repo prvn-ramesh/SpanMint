@@ -15,6 +15,20 @@ npm start
 
 Open [SpanMint](http://127.0.0.1:3000). The signed-out demo generates synthetic data in the browser. Select **Get started** to create your own empty project. Use the sidebar project selector to switch projects or create a team.
 
+## Run with Docker
+
+```sh
+docker run -d -p 3000:3000 -v spanmint_data:/data ghcr.io/prvn-ramesh/spanmint:latest
+```
+
+Or with [compose.yml](compose.yml):
+
+```sh
+docker compose up -d
+```
+
+SQLite data is persisted in `/data/spanmint.sqlite`. Pass `-e DATABASE_URL=postgresql://...` to use PostgreSQL instead.
+
 ## Storage
 
 Copy `.env.example` to `.env` to override the defaults. Restart after changes.

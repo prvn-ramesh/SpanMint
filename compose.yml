@@ -1,0 +1,14 @@
+services:
+  spanmint:
+    image: ghcr.io/prvn-ramesh/spanmint:latest
+    build: .
+    ports:
+      - "3000:3000"
+    environment:
+      DATABASE_URL: sqlite:///data/spanmint.sqlite
+    volumes:
+      - spanmint_data:/data
+    restart: unless-stopped
+
+volumes:
+  spanmint_data:
