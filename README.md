@@ -38,7 +38,13 @@ This version targets local or trusted networks. Signups are open. Email delivery
 
 ## Python client
 
-The [Python client](python/README.md) sends traces to a running SpanMint server. Install it from the repository root with `python -m pip install .` using Python 3.10 or later. Set `SPANMINT_KEY` to a project API key. Set `SPANMINT_URL` if the server is outside the default local address.
+The [Python client](python/README.md) sends traces to a running SpanMint server. Install it from [PyPI](https://pypi.org/project/spanmint/) using Python 3.10 or later.
+
+```sh
+python -m pip install spanmint
+```
+
+For local development, install from the repository root with `python -m pip install .`. Set `SPANMINT_KEY` to a project API key. Set `SPANMINT_URL` if the server is outside the default local address.
 
 ```python
 from spanmint import SpanMint
