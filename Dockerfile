@@ -2,7 +2,7 @@ FROM node:22-slim
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
-COPY server.js db.js ./
+COPY server.js db.js pricing.js ./
 COPY public ./public
 ENV HOST=0.0.0.0 \
     PORT=3000 \

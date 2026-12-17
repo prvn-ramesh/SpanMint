@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { randomBytes, createHash, scrypt, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
 import { query, one, summarySQL, batchUpsertTraces } from "./db.js";
+import { estimateCost } from "./pricing.js";
 
 const files = {
   "/trace.js": ["public/trace.js", "text/javascript"],
@@ -90,9 +91,41 @@ async function saveTrace(project, b) {
   check(b && typeof b === "object", "Invalid trace", 400);
   const ts = b.timestamp === undefined ? Date.now() : Date.parse(b.timestamp);
   const duration = b.latencyMs ?? 0,
-    tokens = b.tokens ?? 0,
-    cost = b.cost ?? 0,
+    inTok = b.inputTokens,
+    outTok = b.outputTokens,
+    tokens = b.tokens ?? (inTok != null || outTok != null ? (inTok ?? 0) + (outTok ?? 0) : 0),
     status = b.status ?? "success";
+  for (const t of [inTok, outTok])
+    check(
+      t === undefined || (Number.isSafeInteger(t) && t >= 0),
+      "Invalid token count",
+      400,
+    );
+  const spans = b.spans;
+  check(!spans || Array.isArray(spans), "Expected spans array", 400);
+  let spanCostSum = 0;
+  const normalizedSpans = spans?.map((s) => {
+    if (!s || typeof s !== "object" || s.cost !== undefined) {
+      if (s && typeof s === "object" && Number.isFinite(s.cost)) spanCostSum += s.cost;
+      return s;
+    }
+    const sIn = s.inputTokens,
+      sOut = s.outputTokens,
+      sTok = s.tokens ?? (sIn != null || sOut != null ? (sIn ?? 0) + (sOut ?? 0) : 0);
+    const sCost = estimateCost(s.model, {
+      inputTokens: sIn,
+      outputTokens: sOut,
+      tokens: sTok,
+    });
+    spanCostSum += sCost;
+    return sCost > 0 || (s.tokens === undefined && sTok > 0)
+      ? { ...s, ...(s.tokens === undefined && sTok > 0 ? { tokens: sTok } : {}), ...(sCost > 0 ? { cost: sCost } : {}) }
+      : s;
+  });
+  const cost =
+    b.cost ??
+    (estimateCost(b.model, { inputTokens: inTok, outputTokens: outTok, tokens }) ||
+      spanCostSum);
   check(
     Number.isFinite(ts) &&
       [duration, tokens, cost].every((v) => Number.isFinite(v) && v >= 0) &&
@@ -110,6 +143,8 @@ async function saveTrace(project, b) {
     cost,
     status,
   };
+  if (inTok !== undefined) trace.inputTokens = inTok;
+  if (outTok !== undefined) trace.outputTokens = outTok;
   for (const k of ["userId", "sessionId", "model"])
     trace[k] = b[k] ? field(b[k], 256) : "";
   for (const key of ["type", "environment", "traceName"])
@@ -122,8 +157,8 @@ async function saveTrace(project, b) {
     );
     trace.tags = b.tags.map((tag) => field(tag));
   }
-  for (const k of ["input", "output", "metadata", "spans"]) trace[k] = b[k];
-  check(!b.spans || Array.isArray(b.spans), "Expected spans array", 400);
+  for (const k of ["input", "output", "metadata"]) trace[k] = b[k];
+  if (normalizedSpans) trace.spans = normalizedSpans;
   return enqueueTrace(project, trace.id, ts, JSON.stringify(trace));
 }
 function compact(record) {
