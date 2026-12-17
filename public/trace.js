@@ -1,18 +1,4 @@
 const explorer = (() => {
-  const fields = {
-    root: "Is Root Observation",
-    name: "Name",
-    type: "Type",
-    environment: "Environment",
-    traceName: "Trace Name",
-    metadata: "Metadata",
-    tags: "Trace Tags",
-    sessionId: "Session ID",
-    userId: "User ID",
-    id: "Trace ID",
-    status: "Status",
-    model: "Model",
-  };
   const columns = {
     ts: "Start Time",
     type: "Type",
@@ -38,16 +24,13 @@ const explorer = (() => {
     busy = false,
     items = [],
     matched = [],
-    picked = {},
-    texts = {},
-    modes = {},
-    expanded,
+    filterName = "",
+    filterType = "",
+    filterTraceName = "",
+    expandedRows = new Set(),
     query = "",
-    find = "",
     size = 50,
     descending = true,
-    chart = false,
-    collapsed = matchMedia("(max-width:650px)").matches,
     quick = "",
     hidden = new Set(),
     active = [],
@@ -74,15 +57,12 @@ const explorer = (() => {
   function reset() {
     clearInterval(poll);
     generation++;
-    picked = {};
-    texts = {};
-    modes = {};
-    expanded = new Set(["name", "type", "environment"]);
-    find = query = quick = "";
+    filterName = filterType = filterTraceName = "";
+    expandedRows = new Set();
+    query = quick = "";
     items = [];
     matched = [];
     active = [];
-    chart = false;
     descending = true;
   }
   function schedule() {
@@ -104,8 +84,16 @@ const explorer = (() => {
       `<div class="heading"><h1>Tracing</h1><div class="fill"></div>
  <label class="range">${icon("calendar-days")}<select id="days">${options([1, 7, 30, 90], days, (x) => "Last " + (x === 1 ? "24 hours" : x + " days"))}</select>${icon("chevron-down")}</label>
  <div class="auto">${btn("refresh", "", "refresh-cw", false, "Refresh now")}<select id="auto" aria-label="Auto-refresh" title="Auto-refresh">${options(intervals, interval, (x) => (!x ? "Off" : x < 60 ? x + "s" : x / 60 + "m"))}</select></div></div>
- <label class="query">${icon("search")}<input id="traceQuery" value="${esc(query)}" placeholder="Search observations — e.g. level:ERROR, -env:staging, latency:>2" /></label>
- <div id="tools"></div><div id="workbench"><div id="facets"></div><div id="observations"></div></div>`;
+ <div id="traceStats" class="traceStats"></div>
+ <div class="searchRow">
+  <label class="query">${icon("search")}<input id="traceQuery" value="${esc(query)}" placeholder="Search observations — e.g. level:ERROR, -env:staging, latency:>2" /></label>
+  <div class="filterSelects">
+   <select id="filterName" aria-label="Filter by Name"></select>
+   <select id="filterType" aria-label="Filter by Type"></select>
+   <select id="filterTraceName" aria-label="Filter by Trace Name"></select>
+  </div>
+ </div>
+ <div id="tools"></div><div id="workbench"><div id="observations"></div></div>`;
     refresh();
     schedule();
   }
@@ -135,77 +123,61 @@ const explorer = (() => {
     };
   }
   function refresh() {
-    items = [];
-    for (const r of rows) {
-      items.push(normalize(r, r, -1));
-      r.spans?.forEach((s, i) => items.push(normalize(r, s, i)));
-    }
+    items = rows.map((r) => ({
+      ...normalize(r, r, -1),
+      spans: (r.spans || [])
+        .filter((s) => s && typeof s === "object")
+        .map((s, i) => normalize(r, s, i)),
+    }));
     items.sort((a, b) => b.ts - a.ts);
     draw();
   }
   function tools() {
+    const hasFilters = Boolean(
+      query ||
+      quick ||
+      filterName ||
+      filterType ||
+      filterTraceName ||
+      selectedSession,
+    );
     $("#tools").innerHTML =
-      `${btn("filter", "Filters", "list-filter", !collapsed)}
- ${btn("errors", "Errors", "circle-alert", quick === "errors")}${btn("slow", "Slow", "timer", quick === "slow", "Latency over 2 seconds")}${btn("cost", "Cost", "dollar-sign", quick === "cost", "Cost over $0.01")}
- <div class="segment">${btn("table", "Table", "table", !chart)}${btn("chart", "Chart", "chart-column", chart)}</div>
+      `${btn("errors", "Errors", "circle-alert", quick === "errors")}${btn("slow", "Slow", "timer", quick === "slow", "Latency over 2 seconds")}${btn("cost", "Cost", "dollar-sign", quick === "cost", "Cost over $0.01")}
  ${selectedSession ? button("clear", "Clear session filter", "x") : ""}
+ ${hasFilters ? btn("reset", "Clear filters", "rotate-ccw") : ""}
  <div class="fill"></div>${p.id && p.role !== "Viewer" ? button("add", "Add trace", "plus", "outline") : ""}
  ${btn("columns", "Columns " + (Object.keys(columns).length - hidden.size) + "/" + Object.keys(columns).length, "columns-3")}${btn("download", "", "download", false, "Download filtered JSON")}`;
-    $("#workbench").classList.toggle("fold", collapsed);
   }
-  function values(o, k) {
-    return k === "tags" ? o.tags : [o[k]];
+  function uniqueValues(key) {
+    const set = new Set();
+    for (const o of items) {
+      if (o[key]) set.add(o[key]);
+      for (const s of o.spans) if (s[key]) set.add(s[key]);
+    }
+    return [...set].sort();
   }
-  function facetPanel() {
-    const panel = $("#facets"),
-      scroll = panel.scrollTop;
-    const count =
-      Object.keys(picked).length + Object.values(texts).filter(Boolean).length;
-    panel.innerHTML =
-      `<div class="line"><strong>Filters ${count || ""}</strong><div class="fill"></div>${btn("reset", "Clear all")}</div>
- <input id="findFilter" placeholder="Search filters" value="${esc(find)}">` +
-      Object.entries(fields)
-        .map(([k, title]) => {
-          const open = expanded.has(k),
-            text = modes[k];
-          let body = "";
-          if (open) {
-            const counts = new Map();
-            const filter = predicate(k, true);
-            if (!text)
-              for (const o of items)
-                if (filter(o))
-                  for (const v of values(o, k))
-                    if (v) counts.set(v, (counts.get(v) || 0) + 1);
-            if (k === "root")
-              for (const value of ["True", "False"])
-                if (!counts.has(value)) counts.set(value, 0);
-            const choices = [...counts].sort((a, b) =>
-              k === "root" ? b[0].localeCompare(a[0]) : b[1] - a[1],
-            );
-            body =
-              (k === "root"
-                ? ""
-                : `<div class="segment">${btn("select:" + k, "Select", null, !text)}${btn("text:" + k, "Text", null, text)}</div>`) +
-              (text
-                ? `<input id="text-${k}" data-text="${k}" placeholder="Contains…" value="${esc(texts[k])}">`
-                : `<div class="choices">${
-                    choices
-                      .slice(0, 100)
-                      .map(
-                        ([v, n]) =>
-                          `<label><input type="checkbox" data-pick="${k}" value="${esc(v)}" ${picked[k] ? (picked[k].has(v) ? "checked" : "") : k === "root" ? "" : "checked"}>${k === "type" ? glyph(v) : ""}<span title="${esc(v)}">${esc(v)}</span><small>${num(n)}</small></label>`,
-                      )
-                      .join("") || "<small>No values</small>"
-                  }${choices.length > 100 ? "<small>Top 100 · Use Text to search all</small>" : ""}</div>`);
-          }
-          return `<div class="facet" data-name="${title.toLowerCase()}" ${title.toLowerCase().includes(find.toLowerCase()) ? "" : "hidden"}><div class="line">${btn("expand:" + k, title, open ? "chevron-down" : "chevron-right")}${picked[k] || texts[k] ? btn("clear:" + k, "Clear") : ""}</div>${body}</div>`;
-        })
-        .join("");
-    panel.scrollTop = scroll;
+  function renderFilters() {
+    const defs = [
+      ["filterName", "All names", filterName, "name"],
+      ["filterType", "All types", filterType, "type"],
+      ["filterTraceName", "All trace names", filterTraceName, "traceName"],
+    ];
+    for (const [id, label, val, key] of defs) {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      const vals = uniqueValues(key);
+      el.innerHTML =
+        `<option value="">${label}</option>` +
+        vals
+          .map(
+            (v) =>
+              `<option value="${esc(v)}" ${v === val ? "selected" : ""}>${esc(v)}</option>`,
+          )
+          .join("");
+    }
   }
-  function predicate(except, ignoreQuery = false) {
-    const terms = (ignoreQuery ? "" : query)
+  function predicate() {
+    const terms = query
       .toLowerCase()
       .split(/[\s,]+/)
       .filter(Boolean)
@@ -220,7 +192,6 @@ const explorer = (() => {
             level: "status",
             env: "environment",
             latency: "latencyMs",
-            isrootobservation: "root",
             traceid: "id",
             tag: "tags",
           }[field] ||
@@ -264,30 +235,20 @@ const explorer = (() => {
           return neg !== str(o[k]).toLowerCase().includes(v);
         };
       });
-    const sets = Object.entries(picked).filter(([k]) => k !== except),
-      parts = Object.entries(texts).filter(([k]) => k !== except);
-    return (o) =>
-      (!selectedSession || o.sessionId === selectedSession) &&
+    const matchesNode = (o) =>
+      (!filterName || o.name === filterName) &&
+      (!filterType || o.type === filterType) &&
+      (!filterTraceName || o.traceName === filterTraceName) &&
       (!quick ||
         (quick === "slow"
           ? o.latencyMs > 2000
           : quick === "cost"
             ? o.cost > 0.01
             : o.status === "error")) &&
-      sets.every(([k, set]) => values(o, k).some((v) => set.has(v))) &&
-      parts.every(([k, t]) =>
-        str(o[k]).toLowerCase().includes(t.toLowerCase()),
-      ) &&
       terms.every((fn) => fn(o));
-  }
-  function histogram() {
-    const start = Date.now() - days * day,
-      step = (days * day) / 72,
-      a = Array(72).fill(0);
-    for (const o of matched)
-      a[Math.min(71, Math.max(0, Math.floor((o.ts - start) / step)))]++;
-    const high = Math.max(1, ...a);
-    return `<div class="hist"><small>Count · ${num(matched.length)} observations${limited ? " · Latest subset" : ""}</small><div class="bars">${a.map((n, i) => `<span title="${stamp(start + i * step)} · ${num(n)}" style="height:${(n * 100) / high}%"></span>`).join("")}</div><div class="axis2">${[0, 12, 24, 36, 48, 60].map((i) => `<small>${new Date(start + i * step).toLocaleString("en-US", days === 1 ? { hour: "numeric" } : { month: "short", day: "numeric" })}</small>`).join("")}</div></div>`;
+    return (o) =>
+      (!selectedSession || o.sessionId === selectedSession) &&
+      (matchesNode(o) || o.spans.some(matchesNode));
   }
   function cell(o, k) {
     const v = o[k];
@@ -298,8 +259,42 @@ const explorer = (() => {
     if (k === "latencyMs") return time(v);
     return esc(Array.isArray(v) ? v.join(", ") : v) || "—";
   }
+  function rowHtml(o, cols, idx, isChild = false) {
+    const action = isChild ? `openSpan:${idx}:${o.i}` : `open:${idx}`;
+    return `<tr tabindex="0" class="${isChild ? "childRow" : ""}" data-tr="${action}">${cols
+      .map((k) => {
+        if (k === "name") {
+          const toggle =
+            !isChild && o.spans.length
+              ? `<button class="expandBtn" data-tr="toggle:${esc(o.id)}" title="${expandedRows.has(o.id) ? "Hide" : "Show"} ${o.spans.length} child observations" aria-label="Toggle child observations">${icon(expandedRows.has(o.id) ? "chevron-down" : "chevron-right")}<span class="spanCount">${o.spans.length}</span></button>`
+              : `<span class="${isChild ? "childIndent" : "leafIndent"}"></span>`;
+          return `<td class="c-name"><div class="nameCell">${toggle}<span>${esc(o.name)}</span></div></td>`;
+        }
+        return `<td class="c-${k}">${cell(o, k)}</td>`;
+      })
+      .join("")}</tr>`;
+  }
+  function renderStats() {
+    const total = matched.length;
+    const ok = matched.filter((o) => o.status !== "error").length;
+    const rate = total ? ((100 * ok) / total).toFixed(1) + "%" : "—";
+    const latencies = matched.map((o) => o.latencyMs).sort((a, b) => a - b);
+    const p95 = total ? time(latencies[Math.floor(0.95 * (total - 1))]) : "—";
+    $("#traceStats").innerHTML = [
+      ["Total traces", num(total)],
+      ["Success rate", rate],
+      ["P95 latency", p95],
+      ["Total cost", money(sum(matched, "cost"))],
+    ]
+      .map(
+        ([label, val]) =>
+          `<div class="statCard"><small>${label}</small><b>${val}</b></div>`,
+      )
+      .join("");
+  }
   function grid() {
     matched = items.filter(predicate());
+    renderStats();
     if (!descending) matched.reverse();
     if (offset >= matched.length) offset = 0;
     const cols = Object.keys(columns).filter((k) => !hidden.has(k)),
@@ -307,26 +302,21 @@ const explorer = (() => {
       scroller = $("#observations .scroll");
     const x = scroller?.scrollLeft || 0,
       y = scroller?.scrollTop || 0;
-    view.classList.toggle("chartOnly", chart);
-    view.innerHTML =
-      histogram() +
-      (chart
-        ? ""
-        : `<div class="scroll"><table><thead><tr>${cols.map((k) => `<th>${k === "ts" ? btn("sort", "Start Time", descending ? "arrow-down" : "arrow-up") : columns[k]}</th>`).join("")}</tr></thead><tbody>${matched
-            .slice(offset, offset + size)
-            .map(
-              (o, i) =>
-                `<tr tabindex="0" data-tr="open:${offset + i}">${cols.map((k) => `<td class="c-${k}">${cell(o, k)}</td>`).join("")}</tr>`,
-            )
-            .join(
-              "",
-            )}</tbody></table>${!matched.length ? '<div class="empty">No matching observations</div>' : ""}</div>
- <div class="pager">Total ${num(matched.length)}<div class="fill"></div>Rows per page <select id="perPage">${options([25, 50, 100], size)}</select> Page ${1 + offset / size} ${btn("prev", "", "chevron-left", false, "Previous page")}${btn("next", "", "chevron-right", false, "Next page")}</div>`);
-    if (!chart) {
-      $("#observations .scroll").scrollTo(x, y);
-      $('[data-tr="prev"]').disabled = !offset;
-      $('[data-tr="next"]').disabled = offset + size >= matched.length;
-    }
+    const body = matched
+      .slice(offset, offset + size)
+      .map((o, i) => {
+        const idx = offset + i;
+        let html = rowHtml(o, cols, idx, false);
+        if (expandedRows.has(o.id) && o.spans.length)
+          html += o.spans.map((s) => rowHtml(s, cols, idx, true)).join("");
+        return html;
+      })
+      .join("");
+    view.innerHTML = `<div class="scroll"><table><thead><tr>${cols.map((k) => `<th>${k === "ts" ? btn("sort", "Start Time", descending ? "arrow-down" : "arrow-up") : columns[k]}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table>${!matched.length ? '<div class="empty">No matching observations</div>' : ""}</div>
+ <div class="pager">Total ${num(matched.length)}<div class="fill"></div>Rows per page <select id="perPage">${options([25, 50, 100], size)}</select> Page ${1 + offset / size} ${btn("prev", "", "chevron-left", false, "Previous page")}${btn("next", "", "chevron-right", false, "Next page")}</div>`;
+    $("#observations .scroll").scrollTo(x, y);
+    $('[data-tr="prev"]').disabled = !offset;
+    $('[data-tr="next"]').disabled = offset + size >= matched.length;
     icons();
   }
   function draw() {
@@ -334,7 +324,7 @@ const explorer = (() => {
       id = el?.id,
       pos = el?.selectionStart;
     tools();
-    facetPanel();
+    renderFilters();
     grid();
     if (id && document.getElementById(id) && pos != null) {
       const input = document.getElementById(id);
@@ -473,18 +463,11 @@ const explorer = (() => {
       case "refresh":
         await load(true);
         return toast("Updated just now");
-      case "filter":
-        collapsed = !collapsed;
-        break;
       case "errors":
       case "slow":
       case "cost":
         quick = quick === a ? "" : a;
         offset = 0;
-        break;
-      case "chart":
-      case "table":
-        chart = a === "chart";
         break;
       case "columns":
         return show(
@@ -499,25 +482,17 @@ const explorer = (() => {
       case "download":
         return save(matched.map(({ r, ...summary }) => summary));
       case "reset":
-        picked = {};
-        texts = {};
-        modes = {};
-        quick = query = find = selectedSession = "";
+        filterName = filterType = filterTraceName = "";
+        quick = query = selectedSession = "";
         $("#traceQuery").value = "";
         offset = 0;
         break;
-      case "expand":
-        if (expanded.has(k)) expanded.delete(k);
-        else expanded.add(k);
-        break;
-      case "clear":
-      case "text":
-      case "select":
-        delete picked[k];
-        delete texts[k];
-        modes[k] = a === "text";
-        offset = 0;
-        break;
+      case "toggle": {
+        const traceId = el.dataset.tr.slice(7);
+        if (expandedRows.has(traceId)) expandedRows.delete(traceId);
+        else expandedRows.add(traceId);
+        return grid();
+      }
       case "sort":
         descending = !descending;
         offset = 0;
@@ -530,6 +505,11 @@ const explorer = (() => {
       case "open":
         active = matched;
         return open(active[k].r, active[k].i, +k);
+      case "openSpan": {
+        const [, idx, spanIdx] = el.dataset.tr.split(":");
+        active = matched;
+        return open(active[idx].r, +spanIdx, +idx);
+      }
       case "up":
       case "down": {
         const next = position + (a === "down" ? 1 : -1);
@@ -576,6 +556,21 @@ const explorer = (() => {
       offset = 0;
       grid();
     }
+    if (id === "filterName") {
+      filterName = value;
+      offset = 0;
+      draw();
+    }
+    if (id === "filterType") {
+      filterType = value;
+      offset = 0;
+      draw();
+    }
+    if (id === "filterTraceName") {
+      filterTraceName = value;
+      offset = 0;
+      draw();
+    }
     if (dataset.col) {
       if (!checked && hidden.size === Object.keys(columns).length - 1) {
         e.target.checked = true;
@@ -586,47 +581,18 @@ const explorer = (() => {
       tools();
       grid();
     }
-    const k = dataset.pick;
-    if (k) {
-      if (!picked[k])
-        picked[k] = new Set(
-          k === "root"
-            ? []
-            : items.flatMap((o) => values(o, k)).filter(Boolean),
-        );
-      if (checked) picked[k].add(value);
-      else picked[k].delete(value);
-      if (
-        k !== "root" &&
-        checked &&
-        items.every((o) => values(o, k).every((v) => !v || picked[k].has(v)))
-      )
-        delete picked[k];
-      if (k === "root" && !picked[k].size) delete picked[k];
-      offset = 0;
-      draw();
-    }
   });
   document.addEventListener("input", (e) => {
-    const { id, value, dataset } = e.target;
+    const { id, value } = e.target;
     if (id === "nodeSearch") {
       treeQuery = value;
       tree();
       return;
     }
-    if (id === "findFilter") {
-      find = value;
-      document
-        .querySelectorAll(".facet")
-        .forEach(
-          (f) => (f.hidden = !f.dataset.name.includes(find.toLowerCase())),
-        );
-      return;
-    }
     if (id === "traceQuery") query = value;
-    else if (dataset.text) texts[dataset.text] = value;
     else return;
     offset = 0;
+    tools();
     grid();
   });
   return { mount, reset, open, refresh };

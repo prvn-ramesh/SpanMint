@@ -138,8 +138,6 @@ test("browser walkthrough", { skip: !process.env.BROWSER_TEST }, async (t) => {
   await page.locator("tbody tr").first().click();
   await page.waitForSelector('dialog h2:text("chat")');
   await click("close");
-  await page.click('[data-tr="expand:root"]');
-  await page.check("[data-pick=root][value=True]");
   await page.fill("#traceQuery", "env:production");
   await page.selectOption("#auto", "5");
   const send = async (path, data) =>
@@ -168,9 +166,10 @@ test("browser walkthrough", { skip: !process.env.BROWSER_TEST }, async (t) => {
   await page.waitForSelector('dialog small:text("attempt")');
   await click("close");
   await page.click('[data-tr="reset"]');
-  await page.click('[data-tr="text:name"]');
-  await page.fill("#text-name", "child");
+  await page.selectOption("#filterName", "child");
   assert.equal(await page.locator("tbody tr").count(), 1);
+  await page.click('[data-tr^="toggle:"]');
+  assert.equal(await page.locator("tbody tr").count(), 2);
   await click("Dashboard");
   await page.waitForSelector("text=Model usage");
   await page.setViewportSize({ width: 390, height: 844 });

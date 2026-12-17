@@ -81,7 +81,7 @@ curl -X POST http://127.0.0.1:3000/api/traces \
 
 Only name is required. Supply an ISO 8601 timestamp in `timestamp` or use server receipt time. Status accepts `success` and `error`. Provide cost in USD. Missing numeric metrics default to zero. Reusing an ID replaces the trace in that project. The response contains the trace ID. SpanMint uses its own JSON format and does not implement OTLP or the Langfuse SDK protocol.
 
-Refresh **Home** to see recent activity. Click a metric to chart it. **Tracing** supports search, status filters, manual entry and details. **Sessions** groups traces with a sessionId. **Dashboard** adds a model usage breakdown. Live views and totals use the latest 5,000 traces in the selected time window and display a notice when truncated.
+Refresh **Home** to see recent activity. Click a metric to chart it. **Tracing** shows summary stats (total traces, success rate, P95 latency, total cost), search, `Name`/`Type`/`Trace Name` filters, quick toggles, manual entry, and span details. **Sessions** groups traces with a sessionId. **Dashboard** adds a model usage breakdown. Live views and totals use the latest 5,000 traces in the selected time window and display a notice when truncated.
 
 ## Tests
 
@@ -89,9 +89,9 @@ Run `npm test` for API integration tests against temporary SQLite. To include br
 
 ## Trace explorer
 
-Tracing lists the root of each trace and its child observations. Optional root fields include `type`, `environment`, `traceName`, and `tags` (a string array). Supply a flat `spans` array with `id` and `parentId` for nested calls. A span may include `type`, `name`, `startMs` relative to the trace, `latencyMs`, `status`, `input`, `output`, `metadata`, and usage metrics.
+Tracing displays summary stats (**Total traces**, **Success rate**, **P95 latency**, **Total cost**) above the search bar and lists root traces as top-level rows, with a toggle on each row to expand and inspect its child observations underneath. Optional root fields include `type`, `environment`, `traceName`, and `tags` (a string array). Supply a flat `spans` array with `id` and `parentId` for nested calls. A span may include `type`, `name`, `startMs` relative to the trace, `latencyMs`, `status`, `input`, `output`, `metadata`, and usage metrics.
 
-Use **Is Root Observation → True** to see one row per trace. Combine filters or enter a query such as `level:error -env:staging latency:>2`. Query latency is in seconds. The table searches previews of input and output (180 characters) and metadata (1,024 characters). Click a row to load the full record. Filter lists show the 100 most common values. Use Text to find others.
+Use the `Name`, `Type`, and `Trace Name` dropdowns beside the search bar for quick filtering, or enter a query such as `level:error -env:staging latency:>2` to filter by any other field. Query latency is in seconds. The table searches previews of input and output (180 characters) and metadata (1,024 characters). Click a row to load the full record.
 
 The Tracing view stops after 5,000 traces or the trace that brings the observation count to 20,000. The refresh selector defaults to Off and remembers the interval in this browser. Polling pauses while the tab is hidden or a dialog is open.
 
