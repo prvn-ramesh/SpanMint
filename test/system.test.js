@@ -97,6 +97,18 @@ test("accounts, access controls, key rotation and scoped traces", async (t) => {
   const uid = (await guest("state")).user.id;
   await owner("role", { project, id: uid, role: "Member" });
   await guest("add", { project, trace });
+  await Promise.all([
+    guest("traces", { name: "batch-1", latencyMs: 100, cost: 0.01, status: "success" }, 200, secret),
+    guest("traces", { name: "batch-2", latencyMs: 500, cost: 0.02, status: "error" }, 200, secret),
+  ]);
+  const qAll = await owner("query", { project, days: 7, limit: 1, offset: 0 });
+  assert.equal(qAll.matchedTotal, 4);
+  assert.equal(qAll.traces.length, 1);
+  assert.equal(qAll.successCount, 3);
+  assert.equal(qAll.p95LatencyMs, 100);
+  const qErr = await owner("query", { project, days: 7, query: "level:error" });
+  assert.equal(qErr.matchedTotal, 1);
+  assert.equal(qErr.traces[0].name, "batch-2");
   await owner("role", { project, id: uid, role: "Remove" });
   await guest("data", { project }, 403);
   await owner("revoke", {

@@ -185,9 +185,12 @@ async function init(id) {
 }
 async function load(quiet = false) {
   const version = ++serial;
-  const data = p.id
-    ? await api("data", { days, observations: page === "Tracing" })
-    : { traces: user ? [] : demo() };
+  const data =
+    p.id && page === "Tracing"
+      ? { traces: [] }
+      : p.id
+        ? await api("data", { days })
+        : { traces: user ? [] : demo() };
   if (version !== serial) return;
   rows = data.traces;
   limited = data.limited;

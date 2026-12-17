@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { randomBytes, createHash, scrypt, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
-import { query, one, summarySQL } from "./db.js";
+import { query, one, summarySQL, batchUpsertTraces } from "./db.js";
 
 const files = {
   "/trace.js": ["public/trace.js", "text/javascript"],
@@ -60,6 +60,32 @@ async function ingest(req, b) {
   check(key, "Invalid API key", 401);
   return saveTrace(key.project, b);
 }
+// ponytail: in-process micro-batch queue coalesces concurrent writes into one DB transaction; swap for a durable external queue if multi-node async ingestion is needed.
+let pendingWrites = [],
+  flushTimer = null;
+async function flushWrites() {
+  flushTimer = null;
+  if (!pendingWrites.length) return;
+  const batch = pendingWrites;
+  pendingWrites = [];
+  try {
+    await batchUpsertTraces(batch);
+    for (const item of batch) item.resolve({ id: item.id });
+  } catch (e) {
+    for (const item of batch) item.reject(e);
+  }
+}
+function enqueueTrace(project, traceId, ts, body) {
+  return new Promise((resolve, reject) => {
+    pendingWrites.push({ project, id: traceId, ts, body, resolve, reject });
+    if (pendingWrites.length >= 64) {
+      clearTimeout(flushTimer);
+      flushWrites();
+    } else if (!flushTimer) {
+      flushTimer = setTimeout(flushWrites, 15);
+    }
+  });
+}
 async function saveTrace(project, b) {
   check(b && typeof b === "object", "Invalid trace", 400);
   const ts = b.timestamp === undefined ? Date.now() : Date.parse(b.timestamp);
@@ -98,14 +124,7 @@ async function saveTrace(project, b) {
   }
   for (const k of ["input", "output", "metadata", "spans"]) trace[k] = b[k];
   check(!b.spans || Array.isArray(b.spans), "Expected spans array", 400);
-  await query(
-    "INSERT INTO traces VALUES(?,?,?,?) ON CONFLICT(project,id) DO UPDATE SET ts=excluded.ts,body=excluded.body",
-    project,
-    trace.id,
-    ts,
-    JSON.stringify(trace),
-  );
-  return { id: trace.id };
+  return enqueueTrace(project, trace.id, ts, JSON.stringify(trace));
 }
 function compact(record) {
   const item = {};
@@ -133,6 +152,200 @@ function compact(record) {
       );
   }
   return item;
+}
+const strVal = (v) =>
+  v == null ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+function normNode(r, s, i) {
+  return {
+    id: r.id,
+    i,
+    name: strVal(s.name) || "span",
+    type: (strVal(s.type) || "SPAN").toUpperCase(),
+    environment: strVal(s.environment || r.environment) || "default",
+    traceName: r.traceName || r.name,
+    tags: r.tags || [],
+    sessionId: r.sessionId || "",
+    userId: r.userId || "",
+    model: strVal(s.model),
+    status: s.status === "error" ? "error" : "success",
+    ts: Date.parse(s.timestamp) || r.ts + (Number(s.startMs) || 0),
+    input: strVal(s.input),
+    output: strVal(s.output),
+    metadata: strVal(s.metadata),
+    latencyMs: Number(s.latencyMs) || 0,
+    cost: Number(s.cost) || 0,
+    tokens: Number(s.tokens) || 0,
+  };
+}
+function buildPredicate(b) {
+  const colKeys = [
+    "ts",
+    "type",
+    "name",
+    "traceName",
+    "input",
+    "output",
+    "metadata",
+    "status",
+    "latencyMs",
+    "cost",
+    "tokens",
+    "model",
+    "environment",
+    "sessionId",
+    "userId",
+    "id",
+    "tags",
+  ];
+  const terms = String(b.query || "")
+    .toLowerCase()
+    .split(/[\s,]+/)
+    .filter(Boolean)
+    .map((term) => {
+      const neg = term.startsWith("-"),
+        word = term.replace(/^-/, ""),
+        pos = word.indexOf(":");
+      const fieldName = word.slice(0, pos),
+        v = word.slice(pos + 1);
+      const k =
+        {
+          level: "status",
+          env: "environment",
+          latency: "latencyMs",
+          traceid: "id",
+          tag: "tags",
+        }[fieldName] || colKeys.find((x) => x.toLowerCase() === fieldName);
+      const op = v.match(/^(>=|<=|>|<|=)([\d.]+)$/);
+      return (o) => {
+        if (pos < 0 || !k)
+          return (
+            neg !==
+            [
+              o.id,
+              o.name,
+              o.type,
+              o.model,
+              o.sessionId,
+              o.userId,
+              o.input,
+              o.output,
+              o.metadata,
+              o.traceName,
+              o.tags,
+            ]
+              .join(" ")
+              .toLowerCase()
+              .includes(word)
+          );
+        if (op) {
+          const n = o[k] / (fieldName === "latency" ? 1000 : 1),
+            x = Number(op[2]);
+          return (
+            neg !==
+            { ">": n > x, "<": n < x, ">=": n >= x, "<=": n <= x, "=": n === x }[
+              op[1]
+            ]
+          );
+        }
+        return neg !== strVal(o[k]).toLowerCase().includes(v);
+      };
+    });
+  const matchesNode = (o) =>
+    (!b.name || o.name === b.name) &&
+    (!b.type || o.type === b.type) &&
+    (!b.traceName || o.traceName === b.traceName) &&
+    (!b.quick ||
+      (b.quick === "slow"
+        ? o.latencyMs > 2000
+        : b.quick === "cost"
+          ? o.cost > 0.01
+          : o.status === "error")) &&
+    terms.every((fn) => fn(o));
+  return (r) => {
+    if (b.sessionId && r.sessionId !== b.sessionId) return false;
+    const root = normNode(r, r, -1);
+    if (matchesNode(root)) return true;
+    return (r.spans || []).some(
+      (s, i) => s && typeof s === "object" && matchesNode(normNode(r, s, i)),
+    );
+  };
+}
+// ponytail: streaming keyset scan removes the 5k-trace ceiling in O(page) memory; replace with SQL JSONB/column indexes if single-project volume exceeds ~100k traces/window.
+async function queryTraces(project, b) {
+  const days = [1, 7, 30, 90].includes(b.days) ? b.days : 7;
+  const until = Date.now(),
+    since = until - days * day;
+  const desc = b.descending !== false;
+  const offset = Math.max(0, Number(b.offset) || 0);
+  const limit = Math.min(200, Math.max(1, Number(b.limit) || 50));
+  const match = buildPredicate(b);
+  const names = new Set(),
+    types = new Set(),
+    traceNames = new Set(),
+    latencies = [];
+  const page = [];
+  let matchedTotal = 0,
+    successCount = 0,
+    totalCost = 0;
+  let ts = desc ? until + 1 : since - 1,
+    cursor = "";
+  const sql = desc
+    ? "SELECT body FROM traces WHERE project=? AND ts BETWEEN ? AND ? AND (ts<? OR (ts=? AND id>?)) ORDER BY ts DESC,id LIMIT 256"
+    : "SELECT body FROM traces WHERE project=? AND ts BETWEEN ? AND ? AND (ts>? OR (ts=? AND id>?)) ORDER BY ts ASC,id LIMIT 256";
+  while (true) {
+    const batch = await query(sql, project, since, until, ts, ts, cursor);
+    for (const row of batch) {
+      const r = JSON.parse(row.body);
+      const rootName = strVal(r.name) || "span";
+      const rootType = (strVal(r.type) || "SPAN").toUpperCase();
+      const rootTraceName = r.traceName || r.name;
+      if (rootName) names.add(rootName);
+      if (rootType) types.add(rootType);
+      if (rootTraceName) traceNames.add(rootTraceName);
+      for (const s of r.spans || []) {
+        if (!s || typeof s !== "object") continue;
+        if (s.name) names.add(strVal(s.name));
+        if (s.type) types.add(strVal(s.type).toUpperCase());
+      }
+      if (match(r)) {
+        if (matchedTotal >= offset && page.length < limit) {
+          const spans = (r.spans || [])
+            .filter((x) => x && typeof x === "object")
+            .map(compact);
+          page.push({
+            ...compact(r),
+            ts: r.ts,
+            userId: r.userId,
+            sessionId: r.sessionId,
+            tags: r.tags,
+            traceName: r.traceName,
+            spans,
+          });
+        }
+        matchedTotal++;
+        if (r.status !== "error") successCount++;
+        totalCost += Number(r.cost) || 0;
+        latencies.push(Number(r.latencyMs) || 0);
+      }
+      cursor = r.id;
+      ts = r.ts;
+    }
+    if (batch.length < 256) break;
+  }
+  latencies.sort((a, b) => a - b);
+  const p95LatencyMs = matchedTotal
+    ? latencies[Math.floor(0.95 * (matchedTotal - 1))]
+    : 0;
+  return {
+    traces: page,
+    matchedTotal,
+    successCount,
+    p95LatencyMs,
+    totalCost,
+    names: [...names].sort(),
+    types: [...types].sort(),
+    traceNames: [...traceNames].sort(),
+  };
 }
 async function tracePage(project, since) {
   // Read bounded batches so full trace bodies don't accumulate in memory.
@@ -282,6 +495,7 @@ async function api(req, res, path, b) {
     check(row, "Trace not found", 404);
     return JSON.parse(row.body);
   }
+  if (path === "/api/query") return queryTraces(p.id, b);
   if (path === "/api/data") {
     const since =
       Date.now() - ([1, 7, 30, 90].includes(b.days) ? b.days : 7) * day;
@@ -406,9 +620,10 @@ createServer(async (req, res) => {
     );
     let body = "";
     req.setEncoding("utf8");
+    const maxBody = Number(process.env.MAX_BODY_BYTES || 1048576);
     for await (const chunk of req) {
       body += chunk;
-      check(body.length <= 262144, "Payload too large", 413);
+      check(body.length <= maxBody, "Payload too large", 413);
     }
     const data = JSON.parse(body);
     check(data && typeof data === "object", "Invalid body", 400);

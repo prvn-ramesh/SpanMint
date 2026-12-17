@@ -24,6 +24,8 @@ const explorer = (() => {
     busy = false,
     items = [],
     matched = [],
+    serverMeta = null,
+    querySeq = 0,
     filterName = "",
     filterType = "",
     filterTraceName = "",
@@ -57,6 +59,8 @@ const explorer = (() => {
   function reset() {
     clearInterval(poll);
     generation++;
+    querySeq++;
+    serverMeta = null;
     filterName = filterType = filterTraceName = "";
     expandedRows = new Set();
     query = quick = "";
@@ -123,6 +127,7 @@ const explorer = (() => {
     };
   }
   function refresh() {
+    if (p.id) return draw();
     items = rows.map((r) => ({
       ...normalize(r, r, -1),
       spans: (r.spans || [])
@@ -158,14 +163,14 @@ const explorer = (() => {
   }
   function renderFilters() {
     const defs = [
-      ["filterName", "All names", filterName, "name"],
-      ["filterType", "All types", filterType, "type"],
-      ["filterTraceName", "All trace names", filterTraceName, "traceName"],
+      ["filterName", "All names", filterName, "name", "names"],
+      ["filterType", "All types", filterType, "type", "types"],
+      ["filterTraceName", "All trace names", filterTraceName, "traceName", "traceNames"],
     ];
-    for (const [id, label, val, key] of defs) {
+    for (const [id, label, val, key, optKey] of defs) {
       const el = document.getElementById(id);
       if (!el) continue;
-      const vals = uniqueValues(key);
+      const vals = p.id ? serverMeta?.[optKey] || [] : uniqueValues(key);
       el.innerHTML =
         `<option value="">${label}</option>` +
         vals
@@ -275,16 +280,26 @@ const explorer = (() => {
       .join("")}</tr>`;
   }
   function renderStats() {
-    const total = matched.length;
-    const ok = matched.filter((o) => o.status !== "error").length;
+    const total = p.id ? serverMeta?.matchedTotal || 0 : matched.length;
+    const ok = p.id
+      ? serverMeta?.successCount || 0
+      : matched.filter((o) => o.status !== "error").length;
     const rate = total ? ((100 * ok) / total).toFixed(1) + "%" : "—";
-    const latencies = matched.map((o) => o.latencyMs).sort((a, b) => a - b);
-    const p95 = total ? time(latencies[Math.floor(0.95 * (total - 1))]) : "—";
+    const p95 = total
+      ? time(
+          p.id
+            ? serverMeta.p95LatencyMs
+            : matched.map((o) => o.latencyMs).sort((a, b) => a - b)[
+                Math.floor(0.95 * (total - 1))
+              ],
+        )
+      : "—";
+    const totalCost = p.id ? serverMeta?.totalCost || 0 : sum(matched, "cost");
     $("#traceStats").innerHTML = [
       ["Total traces", num(total)],
       ["Success rate", rate],
       ["P95 latency", p95],
-      ["Total cost", money(sum(matched, "cost"))],
+      ["Total cost", money(totalCost)],
     ]
       .map(
         ([label, val]) =>
@@ -292,32 +307,62 @@ const explorer = (() => {
       )
       .join("");
   }
-  function grid() {
-    matched = items.filter(predicate());
-    renderStats();
-    if (!descending) matched.reverse();
-    if (offset >= matched.length) offset = 0;
+  function renderGrid() {
+    const total = p.id ? serverMeta?.matchedTotal || 0 : matched.length;
+    if (offset >= total && total > 0) offset = 0;
+    const slice = p.id ? matched : matched.slice(offset, offset + size);
     const cols = Object.keys(columns).filter((k) => !hidden.has(k)),
       view = $("#observations"),
       scroller = $("#observations .scroll");
     const x = scroller?.scrollLeft || 0,
       y = scroller?.scrollTop || 0;
-    const body = matched
-      .slice(offset, offset + size)
+    const body = slice
       .map((o, i) => {
-        const idx = offset + i;
+        const idx = p.id ? i : offset + i;
         let html = rowHtml(o, cols, idx, false);
         if (expandedRows.has(o.id) && o.spans.length)
           html += o.spans.map((s) => rowHtml(s, cols, idx, true)).join("");
         return html;
       })
       .join("");
-    view.innerHTML = `<div class="scroll"><table><thead><tr>${cols.map((k) => `<th>${k === "ts" ? btn("sort", "Start Time", descending ? "arrow-down" : "arrow-up") : columns[k]}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table>${!matched.length ? '<div class="empty">No matching observations</div>' : ""}</div>
- <div class="pager">Total ${num(matched.length)}<div class="fill"></div>Rows per page <select id="perPage">${options([25, 50, 100], size)}</select> Page ${1 + offset / size} ${btn("prev", "", "chevron-left", false, "Previous page")}${btn("next", "", "chevron-right", false, "Next page")}</div>`;
+    view.innerHTML = `<div class="scroll"><table><thead><tr>${cols.map((k) => `<th>${k === "ts" ? btn("sort", "Start Time", descending ? "arrow-down" : "arrow-up") : columns[k]}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table>${!total ? '<div class="empty">No matching observations</div>' : ""}</div>
+ <div class="pager">Total ${num(total)}<div class="fill"></div>Rows per page <select id="perPage">${options([25, 50, 100], size)}</select> Page ${1 + Math.floor(offset / size)} ${btn("prev", "", "chevron-left", false, "Previous page")}${btn("next", "", "chevron-right", false, "Next page")}</div>`;
     $("#observations .scroll").scrollTo(x, y);
     $('[data-tr="prev"]').disabled = !offset;
-    $('[data-tr="next"]').disabled = offset + size >= matched.length;
+    $('[data-tr="next"]').disabled = offset + size >= total;
     icons();
+  }
+  async function grid() {
+    if (!p.id) {
+      matched = items.filter(predicate());
+      if (!descending) matched.reverse();
+      renderStats();
+      return renderGrid();
+    }
+    const seq = ++querySeq;
+    const res = await api("query", {
+      days,
+      query,
+      name: filterName,
+      type: filterType,
+      traceName: filterTraceName,
+      quick,
+      sessionId: selectedSession,
+      offset,
+      limit: size,
+      descending,
+    });
+    if (seq !== querySeq || page !== "Tracing") return;
+    serverMeta = res;
+    matched = res.traces.map((r) => ({
+      ...normalize(r, r, -1),
+      spans: (r.spans || [])
+        .filter((s) => s && typeof s === "object")
+        .map((s, i) => normalize(r, s, i)),
+    }));
+    renderFilters();
+    renderStats();
+    renderGrid();
   }
   function draw() {
     const el = document.activeElement,
@@ -491,7 +536,7 @@ const explorer = (() => {
         const traceId = el.dataset.tr.slice(7);
         if (expandedRows.has(traceId)) expandedRows.delete(traceId);
         else expandedRows.add(traceId);
-        return grid();
+        return renderGrid();
       }
       case "sort":
         descending = !descending;

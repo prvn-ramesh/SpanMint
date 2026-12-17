@@ -3,8 +3,9 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
 const url = process.env.DATABASE_URL?.trim() || "sqlite:///spanmint.sqlite";
-let query;
-if (/^postgres(ql)?:\/\//.test(url)) {
+const isSQLite = !/^postgres(ql)?:\/\//.test(url);
+let query, batchUpsertTraces;
+if (!isSQLite) {
   const { Pool } = await import("pg");
   const pool = new Pool({ connectionString: url });
   query = async (sql, ...values) => {
@@ -16,6 +17,25 @@ if (/^postgres(ql)?:\/\//.test(url)) {
       )
     ).rows;
   };
+  batchUpsertTraces = async (items) => {
+    if (!items.length) return;
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      for (const item of items) {
+        await client.query(
+          "INSERT INTO traces VALUES($1,$2,$3,$4) ON CONFLICT(project,id) DO UPDATE SET ts=excluded.ts,body=excluded.body",
+          [item.project, item.id, item.ts, item.body],
+        );
+      }
+      await client.query("COMMIT");
+    } catch (e) {
+      await client.query("ROLLBACK");
+      throw e;
+    } finally {
+      client.release();
+    }
+  };
 } else {
   if (!url.startsWith("sqlite:///"))
     throw Error("Expected PostgreSQL or sqlite:/// URL");
@@ -26,8 +46,24 @@ if (/^postgres(ql)?:\/\//.test(url)) {
     "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000",
   );
   query = async (sql, ...values) => db.prepare(sql).all(...values);
+  let upsertStmt;
+  batchUpsertTraces = async (items) => {
+    if (!items.length) return;
+    upsertStmt ??= db.prepare(
+      "INSERT INTO traces VALUES(?,?,?,?) ON CONFLICT(project,id) DO UPDATE SET ts=excluded.ts,body=excluded.body",
+    );
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const item of items)
+        upsertStmt.run(item.project, item.id, item.ts, item.body);
+      db.exec("COMMIT");
+    } catch (e) {
+      db.exec("ROLLBACK");
+      throw e;
+    }
+  };
 }
-export { query };
+export { query, batchUpsertTraces };
 export const one = async (...args) => (await query(...args))[0];
 for (const schema of [
   "users(id TEXT PRIMARY KEY,email TEXT UNIQUE NOT NULL,name TEXT NOT NULL,password TEXT NOT NULL)",
@@ -46,3 +82,13 @@ await query("CREATE INDEX IF NOT EXISTS trace_time ON traces(project,ts)");
 export const summarySQL = url.startsWith("sqlite:")
   ? "json_remove(body,'$.input','$.output','$.metadata','$.spans')"
   : "(body::jsonb - ARRAY['input','output','metadata','spans'])::text";
+
+const retentionDays = Number(process.env.RETENTION_DAYS ?? 90);
+if (Number.isFinite(retentionDays) && retentionDays > 0) {
+  const prune = () =>
+    query("DELETE FROM traces WHERE ts < ?", Date.now() - retentionDays * 86400000).catch(
+      (e) => console.error("Retention prune failed:", e),
+    );
+  prune();
+  setInterval(prune, 3600000).unref();
+}
