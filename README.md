@@ -1,0 +1,2 @@
+# SpanMint
+Lightweight AI observability
