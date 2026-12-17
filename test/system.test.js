@@ -111,6 +111,21 @@ test("accounts, access controls, key rotation and scoped traces", async (t) => {
   const qErr = await owner("query", { project, days: 7, query: "level:error" });
   assert.equal(qErr.matchedTotal, 1);
   assert.equal(qErr.traces[0].name, "batch-2");
+  const mInit = await owner("models", { project });
+  assert.equal(mInit.autoPricing, true);
+  assert.ok(mInit.models.length > 0);
+  const mToggle = await owner("models/toggle", { project, autoPricing: false });
+  assert.equal(mToggle.autoPricing, false);
+  const mSave = await owner("models/save", {
+    project,
+    model: "custom-model",
+    inputCost: 1e-6,
+    outputCost: 2e-6,
+    locked: true,
+  });
+  const savedModel = mSave.models.find((m) => m.model === "custom-model");
+  assert.equal(savedModel.locked, true);
+  assert.equal(savedModel.inputCost, 1e-6);
   await owner("role", { project, id: uid, role: "Remove" });
   await guest("data", { project }, 403);
   await owner("revoke", {

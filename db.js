@@ -63,7 +63,7 @@ if (!isSQLite) {
     }
   };
 }
-export { query, batchUpsertTraces };
+export { query, batchUpsertTraces, isSQLite };
 export const one = async (...args) => (await query(...args))[0];
 for (const schema of [
   "users(id TEXT PRIMARY KEY,email TEXT UNIQUE NOT NULL,name TEXT NOT NULL,password TEXT NOT NULL)",
@@ -74,6 +74,8 @@ for (const schema of [
   "projects(id TEXT PRIMARY KEY,team TEXT REFERENCES teams,name TEXT)",
   "keys(id TEXT PRIMARY KEY,project TEXT REFERENCES projects,token TEXT UNIQUE,label TEXT)",
   "traces(project TEXT REFERENCES projects,id TEXT,ts BIGINT,body TEXT,PRIMARY KEY(project,id))",
+  "model_prices(model TEXT PRIMARY KEY,input_cost DOUBLE PRECISION NOT NULL,output_cost DOUBLE PRECISION NOT NULL,locked INTEGER NOT NULL DEFAULT 0,source TEXT NOT NULL DEFAULT 'auto')",
+  "settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)",
 ])
   await query("CREATE TABLE IF NOT EXISTS " + schema);
 await query("CREATE INDEX IF NOT EXISTS trace_time ON traces(project,ts)");

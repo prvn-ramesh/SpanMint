@@ -709,3 +709,24 @@ header button {
 .dark .query input {
   background: transparent;
 }
+
+.toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.toggle input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--mint);
+}
+dialog .toggle {
+  flex-direction: row;
+}
+.muted {
+  color: var(--muted);
+}

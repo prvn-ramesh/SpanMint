@@ -1,8 +1,9 @@
+import { query, one } from "./db.js";
+
 const DEFAULT_URL =
   "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 
-// Fallback rates (USD per token) for offline / disabled remote fetch.
-const FALLBACK = {
+export const FALLBACK = {
   "gpt-4o": [2.5e-6, 1e-5],
   "gpt-4o-mini": [1.5e-7, 6e-7],
   "gpt-4.1": [2e-6, 8e-6],
@@ -23,7 +24,41 @@ const FALLBACK = {
 
 const rates = new Map(Object.entries(FALLBACK));
 
-async function refreshPricing() {
+async function loadFromDb() {
+  const rows = await query("SELECT model,input_cost,output_cost FROM model_prices");
+  for (const r of rows) rates.set(r.model.toLowerCase(), [Number(r.input_cost), Number(r.output_cost)]);
+}
+
+async function seedDefaults() {
+  for (const [model, [inp, out]] of Object.entries(FALLBACK)) {
+    await query(
+      "INSERT INTO model_prices VALUES(?,?,?,0,'builtin') ON CONFLICT(model) DO NOTHING",
+      model,
+      inp,
+      out,
+    );
+  }
+  await query(
+    "INSERT INTO settings VALUES('auto_pricing','true') ON CONFLICT(key) DO NOTHING",
+  );
+  await loadFromDb();
+}
+
+export async function isAutoPricingEnabled() {
+  const row = await one("SELECT value FROM settings WHERE key='auto_pricing'");
+  return row ? row.value !== "false" : true;
+}
+
+export async function setAutoPricing(enabled) {
+  await query(
+    "INSERT INTO settings VALUES('auto_pricing',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+    enabled ? "true" : "false",
+  );
+  if (enabled) await refreshPricing(false);
+}
+
+export async function refreshPricing(force = false) {
+  if (!force && !(await isAutoPricingEnabled())) return;
   const url = process.env.MODEL_PRICING_URL?.trim() || DEFAULT_URL;
   try {
     const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
@@ -35,18 +70,55 @@ async function refreshPricing() {
       const inp = Number(entry.input_cost_per_token);
       const out = Number(entry.output_cost_per_token);
       if (Number.isFinite(inp) && inp >= 0 && Number.isFinite(out) && out >= 0) {
-        rates.set(key.toLowerCase(), [inp, out]);
+        await query(
+          "INSERT INTO model_prices VALUES(?,?,?,0,'auto') ON CONFLICT(model) DO UPDATE SET input_cost=excluded.input_cost,output_cost=excluded.output_cost,source='auto' WHERE model_prices.locked=0",
+          key.toLowerCase(),
+          inp,
+          out,
+        );
       }
     }
+    await query(
+      "INSERT INTO settings VALUES('pricing_updated_at',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+      String(Date.now()),
+    );
+    await loadFromDb();
   } catch {
-    // Keep fallback / previously cached rates when offline or blocked.
+    // Keep existing DB / fallback rates when offline or blocked.
   }
 }
 
-if (process.env.AUTO_MODEL_PRICING !== "false") {
-  refreshPricing();
-  setInterval(refreshPricing, 86400000).unref();
+export async function upsertModelPrice({ model, inputCost, outputCost, locked }) {
+  const m = model.trim().toLowerCase();
+  const lockVal = locked ? 1 : 0;
+  await query(
+    "INSERT INTO model_prices VALUES(?,?,?,?,'custom') ON CONFLICT(model) DO UPDATE SET input_cost=excluded.input_cost,output_cost=excluded.output_cost,locked=excluded.locked,source='custom'",
+    m,
+    inputCost,
+    outputCost,
+    lockVal,
+  );
+  rates.set(m, [inputCost, outputCost]);
 }
+
+export async function getPricingState() {
+  const [autoPricing, updatedRow, models] = await Promise.all([
+    isAutoPricingEnabled(),
+    one("SELECT value FROM settings WHERE key='pricing_updated_at'"),
+    query(
+      "SELECT model,input_cost AS inputCost,output_cost AS outputCost,locked,source FROM model_prices ORDER BY locked DESC,model ASC",
+    ),
+  ]);
+  return {
+    autoPricing,
+    updatedAt: updatedRow ? Number(updatedRow.value) : null,
+    models: models.map((m) => ({ ...m, locked: Boolean(m.locked) })),
+  };
+}
+
+await seedDefaults();
+if (await isAutoPricingEnabled()) refreshPricing(false);
+setInterval(() => refreshPricing(false), 86400000).unref();
 
 function lookupRate(model) {
   if (!model || typeof model !== "string") return null;

@@ -34,6 +34,7 @@ const pages = {
   Home: "house",
   Tracing: "workflow",
   Sessions: "messages-square",
+  Models: "coins",
 };
 const types = [
   ["chat-completion", "message-square", "gpt-4o"],
@@ -55,6 +56,7 @@ let user,
   offset = 0,
   metric = 0,
   selectedSession = "",
+  modelsState = { autoPricing: true, updatedAt: null, models: [] },
   serial = 0;
 let invite = location.hash.match(/^#invite=(\w+)$/)?.[1];
 if (!Object.hasOwn(pages, page)) page = "Home";
@@ -188,12 +190,17 @@ async function load(quiet = false) {
   const data =
     p.id && page === "Tracing"
       ? { traces: [] }
-      : p.id
-        ? await api("data", { days })
-        : { traces: user ? [] : demo() };
+      : p.id && page === "Models"
+        ? await api("models")
+        : p.id
+          ? await api("data", { days })
+          : { traces: user ? [] : demo() };
   if (version !== serial) return;
-  rows = data.traces;
-  limited = data.limited;
+  if (page === "Models" && p.id) modelsState = data;
+  else {
+    rows = data.traces;
+    limited = data.limited;
+  }
   if (quiet && page === "Tracing" && $("#workbench")) return explorer.refresh();
   render();
 }
@@ -238,6 +245,18 @@ function render() {
     `${button("sidebar", "", "panel-left", "square", "Toggle sidebar")}<em></em>${icon("box")}<span>${esc(p.name)}</span>${icon("chevron-right")}<strong>${page}</strong><div class="fill"></div>${!user ? '<span class="demo">Demo project</span>' + button("signup", "Get started", "arrow-up-right", "primary reverse") : ""}${button("theme", "", "", "square", "Toggle theme")}`;
   applyTheme();
   if (page === "Tracing") return explorer.mount();
+  if (page === "Models") {
+    const canEdit = admin() && p.id;
+    $("section").innerHTML =
+      `<div class="heading"><h1>Models</h1><div class="fill"></div>${
+        p.id
+          ? `<label class="toggle"><input type="checkbox" id="autoPricing" ${modelsState.autoPricing ? "checked" : ""} ${canEdit ? "" : "disabled"}>Auto-pull latest updates</label>${canEdit ? button("syncModels", "Sync now", "refresh-cw", "outline") + button("editModel", "Add model", "plus", "primary") : ""}`
+          : ""
+      }</div>
+    <div class="filters"><label>${icon("search")}<input id="search" placeholder="Search models" value="${esc(search)}"></label>${modelsState.updatedAt ? `<small class="muted">Last synced ${stamp(modelsState.updatedAt)}</small>` : ""}</div>
+    <div id="results"></div>`;
+    return results();
+  }
   $("section").innerHTML =
     `<div class="heading"><h1>${page === "Home" ? "Project overview" : page}</h1><div class="fill"></div><label class="range">${icon("calendar-days")}<select id="days">${[1, 7, 30, 90].map((d) => `<option value="${d}" ${d === days ? "selected" : ""}>Last ${d === 1 ? "24 hours" : d + " days"}</option>`).join("")}</select>${icon("chevron-down")}</label>${button("refresh", "", "refresh-cw", "outline square", "Refresh")}</div>
   ${limited ? "<p>Showing the latest 5,000 traces in this range.</p>" : ""}
@@ -345,6 +364,71 @@ const stamp = (ts) =>
   });
 const badge = (s) => `<span class="badge ${s}">${s}</span>`;
 function results() {
+  if (page === "Models") {
+    const list = (
+      p.id
+        ? modelsState.models
+        : [
+            ["gpt-4o", 2.5e-6, 1e-5],
+            ["gpt-4o-mini", 1.5e-7, 6e-7],
+            ["claude-3-5-sonnet", 3e-6, 1.5e-5],
+            ["gemini-2.5-pro", 1.25e-6, 1e-5],
+            ["gemini-2.5-flash", 1.5e-7, 6e-7],
+          ].map(([model, inputCost, outputCost]) => ({
+            model,
+            inputCost,
+            outputCost,
+            locked: false,
+            source: "builtin",
+          }))
+    ).filter(
+      (m) => !search || m.model.toLowerCase().includes(search.toLowerCase()),
+    );
+    const limit = 50;
+    if (offset >= list.length) offset = 0;
+    const perM = (c) => "$" + (Number(c) * 1e6).toFixed(4).replace(/\.?0+$/, "");
+    const canEdit = admin() && p.id;
+    const body = list
+      .slice(offset, offset + limit)
+      .map(
+        (m, i) =>
+          `<tr><td><strong>${esc(m.model)}</strong></td><td>${perM(m.inputCost)}</td><td>${perM(m.outputCost)}</td><td><span class="badge ${m.source === "custom" ? "" : "muted"}">${esc(m.source)}</span></td><td>${
+            canEdit
+              ? button(
+                  "lockModel",
+                  m.locked ? "Locked" : "Auto-update",
+                  m.locked ? "lock" : "unlock",
+                  "outline",
+                  m.locked
+                    ? "Don't update on latest change (click to unlock)"
+                    : "Updates on latest sync (click to lock)",
+                ).replace("<button ", `<button data-model="${esc(m.model)}" `) +
+                button("editModel", "Edit", "pencil", "outline").replace(
+                  "<button ",
+                  `<button data-model="${esc(m.model)}" `,
+                )
+              : m.locked
+                ? "Locked"
+                : "Auto"
+          }</td></tr>`,
+      )
+      .join("");
+    $("#results").innerHTML = table(
+      num(list.length) + " models",
+      ["Model", "Input / 1M", "Output / 1M", "Source", "Actions"],
+      body,
+      list.length > limit
+        ? button("prev", "", "chevron-left", "square", "Previous") +
+          (offset + 1) +
+          " – " +
+          Math.min(offset + limit, list.length) +
+          (offset + limit < list.length
+            ? button("next", "", "chevron-right", "square", "Next")
+            : "")
+        : "",
+    );
+    return icons();
+  }
   const home = page === "Home",
     sessions = page === "Sessions";
   let list = rows.filter(
@@ -509,11 +593,47 @@ document.addEventListener("click", async (e) => {
       selectedSession = "";
       return explorer.refresh();
     case "prev":
-      offset = Math.max(0, offset - 25);
+      offset = Math.max(0, offset - (page === "Models" ? 50 : 25));
       return results();
     case "next":
-      offset += 25;
+      offset += page === "Models" ? 50 : 25;
       return results();
+    case "syncModels":
+      modelsState = await api("models/sync");
+      render();
+      return toast("Model prices synced");
+    case "lockModel": {
+      const m = modelsState.models.find((x) => x.model === el.dataset.model);
+      if (!m) return;
+      modelsState = await api("models/save", {
+        model: m.model,
+        inputCost: m.inputCost,
+        outputCost: m.outputCost,
+        locked: !m.locked,
+      });
+      render();
+      return toast(
+        !m.locked
+          ? "Locked: won't overwrite on sync"
+          : "Unlocked: will update on sync",
+      );
+    }
+    case "editModel": {
+      const m = modelsState.models.find((x) => x.model === el.dataset.model);
+      const inPerM = m ? (m.inputCost * 1e6).toFixed(4).replace(/\.?0+$/, "") : "";
+      const outPerM = m ? (m.outputCost * 1e6).toFixed(4).replace(/\.?0+$/, "") : "";
+      return show(
+        m ? "Edit model pricing" : "Add model pricing",
+        form(
+          "models/save",
+          `<label>Model name<input required name="model" value="${esc(m?.model || "")}" ${m ? "readonly" : ""}></label>
+           <label>Input cost ($ per 1M tokens)<input required name="inputPerM" type="number" step="any" min="0" value="${inPerM}"></label>
+           <label>Output cost ($ per 1M tokens)<input required name="outputPerM" type="number" step="any" min="0" value="${outPerM}"></label>
+           <label class="toggle"><input type="checkbox" name="locked" ${m?.locked || !m ? "checked" : ""}>Don't update on latest change (lock price)</label>`,
+          "Save model",
+        ),
+      );
+    }
     case "close":
       return modal.close();
     case "account":
@@ -598,6 +718,15 @@ document.onchange = async (e) => {
     offset = 0;
     results();
   }
+  if (id === "autoPricing") {
+    modelsState = await api("models/toggle", { autoPricing: e.target.checked });
+    render();
+    toast(
+      e.target.checked
+        ? "Auto-pull latest prices enabled"
+        : "Auto-pull latest prices disabled",
+    );
+  }
   if (dataset.member) {
     if (value !== "Remove" || confirm("Remove this member?"))
       await api("role", { id: dataset.member, role: value });
@@ -611,9 +740,21 @@ document.onsubmit = async (e) => {
   const data = Object.fromEntries(new FormData(f));
   if (invite) data.invite = invite;
   if (act === "add") data.trace = JSON.parse(data.trace);
+  if (act === "models/save") {
+    data.inputCost = Number(data.inputPerM) / 1e6;
+    data.outputCost = Number(data.outputPerM) / 1e6;
+    data.locked = Boolean(f.locked?.checked);
+    delete data.inputPerM;
+    delete data.outputPerM;
+  }
   e.submitter.disabled = true;
   try {
     const result = await api(act, data);
+    if (act === "models/save") {
+      modelsState = result;
+      modal.close();
+      return render();
+    }
     if (act === "key" || act === "invite") {
       const secret =
         result.secret || location.origin + "/#invite=" + result.invite;

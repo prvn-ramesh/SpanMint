@@ -3,7 +3,13 @@ import { readFileSync } from "node:fs";
 import { randomBytes, createHash, scrypt, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
 import { query, one, summarySQL, batchUpsertTraces } from "./db.js";
-import { estimateCost } from "./pricing.js";
+import {
+  estimateCost,
+  getPricingState,
+  setAutoPricing,
+  refreshPricing,
+  upsertModelPrice,
+} from "./pricing.js";
 
 const files = {
   "/trace.js": ["public/trace.js", "text/javascript"],
@@ -530,6 +536,7 @@ async function api(req, res, path, b) {
     check(row, "Trace not found", 404);
     return JSON.parse(row.body);
   }
+  if (path === "/api/models") return getPricingState();
   if (path === "/api/query") return queryTraces(p.id, b);
   if (path === "/api/data") {
     const since =
@@ -560,6 +567,32 @@ async function api(req, res, path, b) {
     );
   check(admin);
   switch (path) {
+    case "/api/models/toggle":
+      await setAutoPricing(Boolean(b.autoPricing));
+      return getPricingState();
+    case "/api/models/sync":
+      await refreshPricing(true);
+      return getPricingState();
+    case "/api/models/save": {
+      const model = field(b.model, 200);
+      const inputCost = Number(b.inputCost),
+        outputCost = Number(b.outputCost);
+      check(
+        Number.isFinite(inputCost) &&
+          inputCost >= 0 &&
+          Number.isFinite(outputCost) &&
+          outputCost >= 0,
+        "Invalid model pricing",
+        400,
+      );
+      await upsertModelPrice({
+        model,
+        inputCost,
+        outputCost,
+        locked: Boolean(b.locked),
+      });
+      return getPricingState();
+    }
     case "/api/project":
       return one(
         "INSERT INTO projects VALUES(?,?,?) RETURNING id",
