@@ -126,6 +126,12 @@ test("accounts, access controls, key rotation and scoped traces", async (t) => {
   const savedModel = mSave.models.find((m) => m.model === "custom-model");
   assert.equal(savedModel.locked, true);
   assert.equal(savedModel.inputCost, 1e-6);
+  await owner("traces/delete", { project, ids: [qErr.traces[0].id] });
+  assert.equal((await owner("query", { project, windowMs: 60000 })).matchedTotal, 4);
+  await owner("traces/delete", { project, sessionIds: ["s"] });
+  assert.equal((await owner("query", { project, windowMs: 60000 })).matchedTotal, 2);
+  await owner("traces/delete", { project, all: true });
+  assert.equal((await owner("query", { project, windowMs: 60000 })).matchedTotal, 0);
   await owner("role", { project, id: uid, role: "Remove" });
   await guest("data", { project }, 403);
   await owner("revoke", {

@@ -259,22 +259,12 @@ h3 {
   text-transform: capitalize;
 }
 .range {
-  position: relative;
   height: 35px;
-}
-.range svg {
-  position: absolute;
-  pointer-events: none;
-  left: 11px;
-}
-.range svg:last-child {
-  left: auto;
-  right: 10px;
-  width: 14px;
+  padding: 0 10px;
+  gap: 6px;
+  border-radius: 7px;
 }
 .range select {
-  appearance: none;
-  padding: 0 32px 0 35px;
   height: 100%;
   font-weight: 500;
 }
@@ -622,13 +612,6 @@ pre {
   }
   .range select {
     font-size: 12px;
-    padding: 0 24px 0 30px;
-  }
-  .range svg {
-    left: 8px;
-  }
-  .range svg:last-child {
-    right: 6px;
   }
 }
 
@@ -729,4 +712,33 @@ dialog .toggle {
 }
 .muted {
   color: var(--muted);
+}
+
+.range input#rangeVal {
+  width: 44px;
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+  padding: 2px 4px;
+  text-align: center;
+  font-weight: 500;
+}
+.range select#rangeUnit {
+  border: 0;
+  background: transparent;
+  padding: 2px 4px;
+}
+
+.confirmActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+button.danger {
+  background: #dc2626;
+  color: #fff;
+}
+button.danger:hover {
+  background: #b91c1c;
 }

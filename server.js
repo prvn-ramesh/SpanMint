@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { randomBytes, createHash, scrypt, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
-import { query, one, summarySQL, batchUpsertTraces } from "./db.js";
+import { query, one, summarySQL, batchUpsertTraces, isSQLite } from "./db.js";
 import {
   estimateCost,
   getPricingState,
@@ -311,11 +311,19 @@ function buildPredicate(b) {
     );
   };
 }
+const windowMs = (b) =>
+  Math.max(
+    1000,
+    Math.min(
+      365 * day,
+      Number(b.windowMs) ||
+        ([1, 7, 30, 90].includes(b.days) ? b.days : 7) * day,
+    ),
+  );
 // ponytail: streaming keyset scan removes the 5k-trace ceiling in O(page) memory; replace with SQL JSONB/column indexes if single-project volume exceeds ~100k traces/window.
 async function queryTraces(project, b) {
-  const days = [1, 7, 30, 90].includes(b.days) ? b.days : 7;
   const until = Date.now(),
-    since = until - days * day;
+    since = until - windowMs(b);
   const desc = b.descending !== false;
   const offset = Math.max(0, Number(b.offset) || 0);
   const limit = Math.min(200, Math.max(1, Number(b.limit) || 50));
@@ -539,8 +547,7 @@ async function api(req, res, path, b) {
   if (path === "/api/models") return getPricingState();
   if (path === "/api/query") return queryTraces(p.id, b);
   if (path === "/api/data") {
-    const since =
-      Date.now() - ([1, 7, 30, 90].includes(b.days) ? b.days : 7) * day;
+    const since = Date.now() - windowMs(b);
     if (b.observations) return tracePage(p.id, since);
     const rows = await query(
       "SELECT " +
@@ -567,6 +574,30 @@ async function api(req, res, path, b) {
     );
   check(admin);
   switch (path) {
+    case "/api/traces/delete": {
+      if (b.all === true) {
+        await query("DELETE FROM traces WHERE project=?", p.id);
+        return {};
+      }
+      if (Array.isArray(b.ids)) {
+        for (const traceId of b.ids)
+          await query(
+            "DELETE FROM traces WHERE project=? AND id=?",
+            p.id,
+            field(traceId, 128),
+          );
+        return {};
+      }
+      if (Array.isArray(b.sessionIds)) {
+        const sql = isSQLite
+          ? "DELETE FROM traces WHERE project=? AND json_extract(body,'$.sessionId')=?"
+          : "DELETE FROM traces WHERE project=? AND (body::jsonb)->>'sessionId'=?";
+        for (const sid of b.sessionIds)
+          await query(sql, p.id, field(sid, 256));
+        return {};
+      }
+      check(false, "Expected ids, sessionIds, or all:true", 400);
+    }
     case "/api/models/toggle":
       await setAutoPricing(Boolean(b.autoPricing));
       return getPricingState();

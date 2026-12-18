@@ -30,6 +30,7 @@ const explorer = (() => {
     filterType = "",
     filterTraceName = "",
     expandedRows = new Set(),
+    selectedTraces = new Set(),
     query = "",
     size = 50,
     descending = true,
@@ -63,6 +64,7 @@ const explorer = (() => {
     serverMeta = null;
     filterName = filterType = filterTraceName = "";
     expandedRows = new Set();
+    selectedTraces = new Set();
     query = quick = "";
     items = [];
     matched = [];
@@ -86,7 +88,7 @@ const explorer = (() => {
   function mount() {
     $("section").innerHTML =
       `<div class="heading"><h1>Tracing</h1><div class="fill"></div>
- <label class="range">${icon("calendar-days")}<select id="days">${options([1, 7, 30, 90], days, (x) => "Last " + (x === 1 ? "24 hours" : x + " days"))}</select>${icon("chevron-down")}</label>
+ ${rangePicker()}
  <div class="auto">${btn("refresh", "", "refresh-cw", false, "Refresh now")}<select id="auto" aria-label="Auto-refresh" title="Auto-refresh">${options(intervals, interval, (x) => (!x ? "Off" : x < 60 ? x + "s" : x / 60 + "m"))}</select></div></div>
  <div id="traceStats" class="traceStats"></div>
  <div class="searchRow">
@@ -146,10 +148,13 @@ const explorer = (() => {
       filterTraceName ||
       selectedSession,
     );
+    const canDelete = !p.id || admin();
     $("#tools").innerHTML =
       `${btn("errors", "Errors", "circle-alert", quick === "errors")}${btn("slow", "Slow", "timer", quick === "slow", "Latency over 2 seconds")}${btn("cost", "Cost", "dollar-sign", quick === "cost", "Cost over $0.01")}
  ${selectedSession ? button("clear", "Clear session filter", "x") : ""}
  ${hasFilters ? btn("reset", "Clear filters", "rotate-ccw") : ""}
+ ${canDelete && selectedTraces.size ? btn("deleteSelected", "Delete selected (" + selectedTraces.size + ")", "trash-2") : ""}
+ ${canDelete ? btn("resetProject", "Reset project", "trash-2") : ""}
  <div class="fill"></div>${p.id && p.role !== "Viewer" ? button("add", "Add trace", "plus", "outline") : ""}
  ${btn("columns", "Columns " + (Object.keys(columns).length - hidden.size) + "/" + Object.keys(columns).length, "columns-3")}${btn("download", "", "download", false, "Download filtered JSON")}`;
   }
@@ -264,9 +269,12 @@ const explorer = (() => {
     if (k === "latencyMs") return time(v);
     return esc(Array.isArray(v) ? v.join(", ") : v) || "—";
   }
-  function rowHtml(o, cols, idx, isChild = false) {
+  function rowHtml(o, cols, idx, isChild = false, canDelete = false) {
     const action = isChild ? `openSpan:${idx}:${o.i}` : `open:${idx}`;
-    return `<tr tabindex="0" class="${isChild ? "childRow" : ""}" data-tr="${action}">${cols
+    const selCell = canDelete
+      ? `<td>${isChild ? "" : `<input type="checkbox" data-sel-trace="${esc(o.id)}" ${selectedTraces.has(o.id) ? "checked" : ""} aria-label="Select trace">`}</td>`
+      : "";
+    return `<tr tabindex="0" class="${isChild ? "childRow" : ""}" data-tr="${action}">${selCell}${cols
       .map((k) => {
         if (k === "name") {
           const toggle =
@@ -316,16 +324,20 @@ const explorer = (() => {
       scroller = $("#observations .scroll");
     const x = scroller?.scrollLeft || 0,
       y = scroller?.scrollTop || 0;
+    const canDelete = !p.id || admin();
     const body = slice
       .map((o, i) => {
         const idx = p.id ? i : offset + i;
-        let html = rowHtml(o, cols, idx, false);
+        let html = rowHtml(o, cols, idx, false, canDelete);
         if (expandedRows.has(o.id) && o.spans.length)
-          html += o.spans.map((s) => rowHtml(s, cols, idx, true)).join("");
+          html += o.spans.map((s) => rowHtml(s, cols, idx, true, canDelete)).join("");
         return html;
       })
       .join("");
-    view.innerHTML = `<div class="scroll"><table><thead><tr>${cols.map((k) => `<th>${k === "ts" ? btn("sort", "Start Time", descending ? "arrow-down" : "arrow-up") : columns[k]}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table>${!total ? '<div class="empty">No matching observations</div>' : ""}</div>
+    const selHead = canDelete
+      ? `<th><input type="checkbox" id="selectAllTraces" ${slice.length && slice.every((o) => selectedTraces.has(o.id)) ? "checked" : ""} aria-label="Select all traces"></th>`
+      : "";
+    view.innerHTML = `<div class="scroll"><table><thead><tr>${selHead}${cols.map((k) => `<th>${k === "ts" ? btn("sort", "Start Time", descending ? "arrow-down" : "arrow-up") : columns[k]}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table>${!total ? '<div class="empty">No matching observations</div>' : ""}</div>
  <div class="pager">Total ${num(total)}<div class="fill"></div>Rows per page <select id="perPage">${options([25, 50, 100], size)}</select> Page ${1 + Math.floor(offset / size)} ${btn("prev", "", "chevron-left", false, "Previous page")}${btn("next", "", "chevron-right", false, "Next page")}</div>`;
     $("#observations .scroll").scrollTo(x, y);
     $('[data-tr="prev"]').disabled = !offset;
@@ -341,7 +353,7 @@ const explorer = (() => {
     }
     const seq = ++querySeq;
     const res = await api("query", {
-      days,
+      windowMs: windowMs(),
       query,
       name: filterName,
       type: filterType,
@@ -501,6 +513,7 @@ const explorer = (() => {
     setTimeout(() => URL.revokeObjectURL(url), 2000);
   }
   document.addEventListener("click", async (e) => {
+    if (e.target.closest('input[type="checkbox"]')) return;
     const el = e.target.closest("[data-tr]");
     if (!el) return;
     const [a, k] = el.dataset.tr.split(":");
@@ -508,6 +521,39 @@ const explorer = (() => {
       case "refresh":
         await load(true);
         return toast("Updated just now");
+      case "deleteSelected":
+        if (!selectedTraces.size) return;
+        return confirmAction(
+          "Delete selected traces?",
+          `This will permanently delete ${selectedTraces.size} selected trace(s) and their child observations. This cannot be undone.`,
+          "Delete traces",
+          async () => {
+            if (p.id) await api("traces/delete", { ids: [...selectedTraces] });
+            else {
+              rows = rows.filter((r) => !selectedTraces.has(r.id));
+              items = items.filter((o) => !selectedTraces.has(o.id));
+            }
+            selectedTraces.clear();
+            toast("Deleted selected traces");
+            draw();
+          },
+        );
+      case "resetProject":
+        return confirmAction(
+          "Reset project?",
+          "Warning: this will permanently delete ALL traces, spans, and sessions in this project. This action cannot be undone.",
+          "Delete all data",
+          async () => {
+            if (p.id) await api("traces/delete", { all: true });
+            else {
+              rows = [];
+              items = [];
+            }
+            selectedTraces.clear();
+            toast("Project reset");
+            draw();
+          },
+        );
       case "errors":
       case "slow":
       case "cost":
@@ -591,6 +637,23 @@ const explorer = (() => {
   });
   document.addEventListener("change", (e) => {
     const { id, value, dataset, checked } = e.target;
+    if (id === "selectAllTraces") {
+      document
+        .querySelectorAll("[data-sel-trace]")
+        .forEach((cb) =>
+          checked
+            ? selectedTraces.add(cb.dataset.selTrace)
+            : selectedTraces.delete(cb.dataset.selTrace),
+        );
+      tools();
+      renderGrid();
+    }
+    if (dataset.selTrace) {
+      if (checked) selectedTraces.add(dataset.selTrace);
+      else selectedTraces.delete(dataset.selTrace);
+      tools();
+      renderGrid();
+    }
     if (id === "auto") {
       interval = Number(value);
       localStorage.traceRefresh = interval;

@@ -49,15 +49,26 @@ let user,
   p = sample,
   rows = [],
   limited = false,
-  days = 7,
+  rangeVal = 7,
+  rangeUnit = day,
   page = location.hash.slice(1),
   search = "",
   status = "",
   offset = 0,
   metric = 0,
   selectedSession = "",
+  selectedSessions = new Set(),
   modelsState = { autoPricing: true, updatedAt: null, models: [] },
   serial = 0;
+const windowMs = () => Math.max(1, rangeVal) * rangeUnit;
+const rangeUnits = [
+  [1000, "seconds"],
+  [60000, "minutes"],
+  [3600000, "hours"],
+  [day, "days"],
+];
+const rangePicker = () =>
+  `<div class="range">${icon("calendar-days")}<span>Last</span><input id="rangeVal" type="number" min="1" max="999" value="${rangeVal}" aria-label="Time value"><select id="rangeUnit" aria-label="Time unit">${rangeUnits.map(([ms, label]) => `<option value="${ms}" ${ms === rangeUnit ? "selected" : ""}>${label}</option>`).join("")}</select></div>`;
 let invite = location.hash.match(/^#invite=(\w+)$/)?.[1];
 if (!Object.hasOwn(pages, page)) page = "Home";
 const admin = () => ["Owner", "Admin"].includes(p.role);
@@ -103,10 +114,13 @@ function demo() {
     0.66, 0.6, 0.48, 0.64, 0.85, 0.97, 0.75, 0.67, 0.78, 0.94, 1.06, 0.91, 0.76,
     0.62, 0.72, 0.94, 1.13,
   ];
-  for (let i = 0; i < (days === 1 ? 24 : days * 4); i++) {
-    const width = day / (days === 1 ? 24 : 4);
+  const w = windowMs(),
+    days = Math.max(1, Math.round(w / day));
+  const stepCount = w <= day ? 24 : Math.min(90, days * 4);
+  for (let i = 0; i < stepCount; i++) {
+    const width = w / stepCount;
     const count = Math.round(
-      (days === 1 ? 78 : 635) * trend[28 - (i % 29)] * (0.91 + 0.18 * random()),
+      (w <= day ? 78 : 635) * trend[28 - (i % 29)] * (0.91 + 0.18 * random()),
     );
     for (let j = 0; j < count; j++) {
       const n = list.length,
@@ -133,7 +147,7 @@ function demo() {
         tags: [k === 1 ? "search" : "chat", n % 3 ? "web" : "mobile"],
         metadata: { channel: n % 3 ? "web" : "mobile", version: "v2" },
         spans:
-          days > 7 && n % 10
+          w > 7 * day && n % 10
             ? []
             : [
                 {
@@ -193,7 +207,7 @@ async function load(quiet = false) {
       : p.id && page === "Models"
         ? await api("models")
         : p.id
-          ? await api("data", { days })
+          ? await api("data", { windowMs: windowMs() })
           : { traces: user ? [] : demo() };
   if (version !== serial) return;
   if (page === "Models" && p.id) modelsState = data;
@@ -207,6 +221,7 @@ async function load(quiet = false) {
 function reset() {
   explorer.reset();
   search = status = selectedSession = "";
+  selectedSessions = new Set();
   offset = metric = 0;
 }
 function navigate(next, session = "") {
@@ -258,7 +273,7 @@ function render() {
     return results();
   }
   $("section").innerHTML =
-    `<div class="heading"><h1>${page === "Home" ? "Project overview" : page}</h1><div class="fill"></div><label class="range">${icon("calendar-days")}<select id="days">${[1, 7, 30, 90].map((d) => `<option value="${d}" ${d === days ? "selected" : ""}>Last ${d === 1 ? "24 hours" : d + " days"}</option>`).join("")}</select>${icon("chevron-down")}</label>${button("refresh", "", "refresh-cw", "outline square", "Refresh")}</div>
+    `<div class="heading"><h1>${page === "Home" ? "Project overview" : page}</h1><div class="fill"></div>${rangePicker()}${button("refresh", "", "refresh-cw", "outline square", "Refresh")}</div>
   ${limited ? "<p>Showing the latest 5,000 traces in this range.</p>" : ""}
   ${page === "Home" ? overview() : filters()}
   <div id="results"></div>`;
@@ -283,9 +298,11 @@ function fmt(n, i) {
   return [num, num, time, money][i](n);
 }
 function buckets() {
-  const count = days === 1 ? 24 : days === 7 ? 28 : days;
+  const w = windowMs(),
+    days = Math.max(1, Math.round(w / day));
+  const count = w <= day ? 24 : days === 7 ? 28 : Math.min(90, days);
   const end = Date.now(),
-    step = (day * days) / count;
+    step = w / count;
   const bins = Array.from({ length: count }, (_, i) => ({
     t: end - step * (count - i),
     data: [],
@@ -321,7 +338,7 @@ function overview() {
         )}</button>`,
     )
     .join("")}</div>
-  <article class="chart"><div class="bar"><h2>${["Trace volume", "Session volume", "Average latency", "Total cost"][metric]}</h2><div class="fill"></div>${!metric ? '<span class="legend">Success</span><span class="legend error">Error</span>' : ""}<small>${days === 1 ? "Hourly" : days === 7 ? "Every 6 hours" : "Daily"}</small></div>
+  <article class="chart"><div class="bar"><h2>${["Trace volume", "Session volume", "Average latency", "Total cost"][metric]}</h2><div class="fill"></div>${!metric ? '<span class="legend">Success</span><span class="legend error">Error</span>' : ""}<small>${windowMs() <= 3600000 ? "Per interval" : windowMs() <= day ? "Hourly" : windowMs() <= 7 * day ? "Every 6 hours" : "Daily"}</small></div>
   ${rows.length ? chart(bins) : empty()}</article>`;
 }
 function chart(bins) {
@@ -332,9 +349,13 @@ function chart(bins) {
   const date = (t) =>
     new Date(t).toLocaleString(
       "en-US",
-      days === 1 ? { hour: "numeric" } : { day: "numeric", month: "short" },
+      windowMs() <= 3600000
+        ? { hour: "numeric", minute: "2-digit" }
+        : windowMs() <= day
+          ? { hour: "numeric" }
+          : { day: "numeric", month: "short" },
     );
-  const labels = days === 1 ? 6 : days === 7 ? 7 : 6;
+  const labels = windowMs() <= day ? 6 : 7;
   return `<div class="plot">${Array.from({ length: 5 }, (_, i) => `<div class="grid" style="bottom:${25 * i}%"><span>${fmt(Number((i * tick).toPrecision(5)), metric)}</span></div>`).join("")}
   ${bins
     .map(({ t, data }, i) => {
@@ -351,7 +372,8 @@ function empty() {
   return `<div class="empty">No traces in this range.${admin() ? button("keys", "Connect your app", "key-round", "outline") : ""}</div>`;
 }
 function filters() {
-  return `<div class="filters"><label>${icon("search")}<input id="search" placeholder="Search by name, ID, user or model" value="${esc(search)}"></label><select id="status">${["", "success", "error"].map((s) => `<option value="${s}" ${s === status ? "selected" : ""}>${s || "All statuses"}</option>`).join("")}</select>${page === "Tracing" && p.id && p.role !== "Viewer" ? button("add", "Add trace", "plus", "outline") : ""}</div>${selectedSession ? button("clear", "Clear session filter", "x", "outline") : ""}`;
+  const canDelete = !p.id || admin();
+  return `<div class="filters"><label>${icon("search")}<input id="search" placeholder="Search by name, ID, user or model" value="${esc(search)}"></label><select id="status">${["", "success", "error"].map((s) => `<option value="${s}" ${s === status ? "selected" : ""}>${s || "All statuses"}</option>`).join("")}</select>${canDelete && selectedSessions.size ? button("deleteSessions", "Delete selected (" + selectedSessions.size + ")", "trash-2", "outline") : ""}${canDelete && page === "Sessions" ? button("resetProject", "Reset project", "trash-2", "outline") : ""}</div>${selectedSession ? button("clear", "Clear session filter", "x", "outline") : ""}`;
 }
 const stamp = (ts) =>
   new Date(ts).toLocaleString("en-US", {
@@ -450,12 +472,13 @@ function results() {
     );
   const limit = home ? 6 : 25;
   if (offset >= list.length) offset = 0;
-  const body = list
-    .slice(offset, offset + limit)
+  const canDelete = sessions && (!p.id || admin());
+  const slice = list.slice(offset, offset + limit);
+  const body = slice
     .map((item) => {
       if (sessions) {
         const r = item[0];
-        return `<tr tabindex="0" data-do="session" data-index="${rows.indexOf(r)}"><td>${esc(r.sessionId)}</td><td>${stamp(r.ts)}</td><td>${esc(r.userId)}</td><td>${item.length}</td><td>${num(sum(item, "tokens"))}</td><td>$${sum(item, "cost").toFixed(4)}</td></tr>`;
+        return `<tr tabindex="0" data-do="session" data-index="${rows.indexOf(r)}">${canDelete ? `<td><input type="checkbox" data-sel-session="${esc(r.sessionId)}" ${selectedSessions.has(r.sessionId) ? "checked" : ""}></td>` : ""}<td>${esc(r.sessionId)}</td><td>${stamp(r.ts)}</td><td>${esc(r.userId)}</td><td>${item.length}</td><td>${num(sum(item, "tokens"))}</td><td>$${sum(item, "cost").toFixed(4)}</td></tr>`;
       }
       const r = item,
         i = types.findIndex((x) => x[0] === r.name);
@@ -469,7 +492,19 @@ function results() {
           " " +
           page.toLowerCase().replace("tracing", "traces"),
     sessions
-      ? ["Session ID", "Last active", "User", "Traces", "Tokens", "Cost"]
+      ? [
+          ...(canDelete
+            ? [
+                `<input type="checkbox" id="selectAllSessions" ${slice.length && slice.every((it) => selectedSessions.has(it[0].sessionId)) ? "checked" : ""} aria-label="Select all sessions">`,
+              ]
+            : []),
+          "Session ID",
+          "Last active",
+          "User",
+          "Traces",
+          "Tokens",
+          "Cost",
+        ]
       : [
           "Name",
           "Timestamp",
@@ -504,6 +539,14 @@ function show(title, body) {
   modal.innerHTML = `<div class="bar"><h2>${esc(title)}</h2><div class="fill"></div>${button("close", "", "x", "square", "Close")}</div><div class="content">${body}</div>`;
   icons();
   modal.showModal();
+}
+let pendingConfirm = null;
+function confirmAction(title, message, confirmLabel, onConfirm) {
+  pendingConfirm = onConfirm;
+  show(
+    title,
+    `<p>${esc(message)}</p><div class="confirmActions">${button("close", "Cancel", "", "outline")}${button("confirmAction", confirmLabel, "trash-2", "danger")}</div>`,
+  );
 }
 const input = (name, label, type = "text") =>
   `<label>${label}<input required name="${name}" type="${type}" maxlength="${type === "text" ? 100 : 254}" ${type === "password" ? 'minlength="8"' : ""}></label>`;
@@ -563,6 +606,7 @@ async function keys() {
   );
 }
 document.addEventListener("click", async (e) => {
+  if (e.target.closest('input[type="checkbox"]')) return;
   const el = e.target.closest("[data-do]");
   if (!el) return;
   const { do: act, index, id } = el.dataset;
@@ -681,6 +725,42 @@ document.addEventListener("click", async (e) => {
     case "copy":
       await navigator.clipboard.writeText($("#secret").textContent);
       return toast("Copied");
+    case "confirmAction": {
+      const fn = pendingConfirm;
+      pendingConfirm = null;
+      modal.close();
+      if (fn) await fn();
+      return;
+    }
+    case "deleteSessions":
+      if (!selectedSessions.size) return;
+      return confirmAction(
+        "Delete selected sessions?",
+        `This will permanently delete ${selectedSessions.size} selected session(s) and all traces inside them. This cannot be undone.`,
+        "Delete sessions",
+        async () => {
+          if (p.id) await api("traces/delete", { sessionIds: [...selectedSessions] });
+          else rows = rows.filter((r) => !selectedSessions.has(r.sessionId));
+          selectedSessions.clear();
+          if (p.id) await load();
+          else render();
+          toast("Deleted selected sessions");
+        },
+      );
+    case "resetProject":
+      return confirmAction(
+        "Reset project?",
+        "Warning: this will permanently delete ALL traces, spans, and sessions in this project. This action cannot be undone.",
+        "Delete all data",
+        async () => {
+          if (p.id) await api("traces/delete", { all: true });
+          else rows = [];
+          selectedSessions.clear();
+          if (p.id) await load();
+          else render();
+          toast("Project reset");
+        },
+      );
     case "add":
       return show(
         "Add trace",
@@ -707,11 +787,27 @@ document.oninput = (e) => {
   }
 };
 document.onchange = async (e) => {
-  const { id, value, dataset } = e.target;
-  if (id === "days") {
-    days = Number(value);
+  const { id, value, dataset, checked } = e.target;
+  if (id === "rangeVal" || id === "rangeUnit") {
+    rangeVal = Math.max(1, Number($("#rangeVal").value) || 1);
+    rangeUnit = Number($("#rangeUnit").value) || day;
     offset = 0;
     await load();
+  }
+  if (id === "selectAllSessions") {
+    document
+      .querySelectorAll("[data-sel-session]")
+      .forEach((cb) =>
+        checked
+          ? selectedSessions.add(cb.dataset.selSession)
+          : selectedSessions.delete(cb.dataset.selSession),
+      );
+    render();
+  }
+  if (dataset.selSession) {
+    if (checked) selectedSessions.add(dataset.selSession);
+    else selectedSessions.delete(dataset.selSession);
+    render();
   }
   if (id === "status") {
     status = value;
