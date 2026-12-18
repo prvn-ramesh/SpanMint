@@ -57,35 +57,52 @@ export async function setAutoPricing(enabled) {
   if (enabled) await refreshPricing(false);
 }
 
+let refreshPromise = null,
+  lastUnknownSync = 0;
+
 export async function refreshPricing(force = false) {
+  if (refreshPromise) return refreshPromise;
   if (!force && !(await isAutoPricingEnabled())) return;
-  const url = process.env.MODEL_PRICING_URL?.trim() || DEFAULT_URL;
-  try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
-    if (!res.ok) return;
-    const data = await res.json();
-    if (!data || typeof data !== "object") return;
-    for (const [key, entry] of Object.entries(data)) {
-      if (!entry || typeof entry !== "object") continue;
-      const inp = Number(entry.input_cost_per_token);
-      const out = Number(entry.output_cost_per_token);
-      if (Number.isFinite(inp) && inp >= 0 && Number.isFinite(out) && out >= 0) {
-        await query(
-          "INSERT INTO model_prices VALUES(?,?,?,0,'auto') ON CONFLICT(model) DO UPDATE SET input_cost=excluded.input_cost,output_cost=excluded.output_cost,source='auto' WHERE model_prices.locked=0",
-          key.toLowerCase(),
-          inp,
-          out,
-        );
+  refreshPromise = (async () => {
+    const url = process.env.MODEL_PRICING_URL?.trim() || DEFAULT_URL;
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data || typeof data !== "object") return;
+      for (const [key, entry] of Object.entries(data)) {
+        if (!entry || typeof entry !== "object") continue;
+        const inp = Number(entry.input_cost_per_token);
+        const out = Number(entry.output_cost_per_token);
+        if (Number.isFinite(inp) && inp >= 0 && Number.isFinite(out) && out >= 0) {
+          await query(
+            "INSERT INTO model_prices VALUES(?,?,?,0,'auto') ON CONFLICT(model) DO UPDATE SET input_cost=excluded.input_cost,output_cost=excluded.output_cost,source='auto' WHERE model_prices.locked=0",
+            key.toLowerCase(),
+            inp,
+            out,
+          );
+        }
       }
+      await query(
+        "INSERT INTO settings VALUES('pricing_updated_at',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        String(Date.now()),
+      );
+      await loadFromDb();
+    } catch {
+      // Keep existing DB / fallback rates when offline or blocked.
+    } finally {
+      refreshPromise = null;
     }
-    await query(
-      "INSERT INTO settings VALUES('pricing_updated_at',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-      String(Date.now()),
-    );
-    await loadFromDb();
-  } catch {
-    // Keep existing DB / fallback rates when offline or blocked.
-  }
+  })();
+  return refreshPromise;
+}
+
+export async function ensureModelPricing(model) {
+  if (!model || lookupRate(model)) return;
+  const now = Date.now();
+  if (now - lastUnknownSync < 300000) return;
+  lastUnknownSync = now;
+  await refreshPricing(false);
 }
 
 export async function upsertModelPrice({ model, inputCost, outputCost, locked }) {

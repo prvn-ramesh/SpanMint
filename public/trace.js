@@ -267,6 +267,13 @@ const explorer = (() => {
     if (k === "status") return badge(v);
     if (k === "cost") return "$" + v.toFixed(4);
     if (k === "latencyMs") return time(v);
+    if (k === "model" && v) {
+      const addCost =
+        o.cost === 0 && p.id && admin()
+          ? `<button class="addPriceBtn" data-tr="priceModel:${esc(v)}" title="Add cost for this model">+ cost</button>`
+          : "";
+      return `<span class="modelCell"><span>${esc(v)}</span>${addCost}</span>`;
+    }
     return esc(Array.isArray(v) ? v.join(", ") : v) || "—";
   }
   function rowHtml(o, cols, idx, isChild = false, canDelete = false) {
@@ -596,6 +603,11 @@ const explorer = (() => {
       case "open":
         active = matched;
         return open(active[k].r, active[k].i, +k);
+      case "priceModel": {
+        const modelName = el.dataset.tr.slice(11);
+        modelsState = await api("models");
+        return openModelModal(modelName);
+      }
       case "openSpan": {
         const [, idx, spanIdx] = el.dataset.tr.split(":");
         active = matched;

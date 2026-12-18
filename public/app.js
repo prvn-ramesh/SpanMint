@@ -559,6 +559,22 @@ function auth(act = "login") {
     `${invite ? "<p>Use the invited email to join the team.</p>" : ""}${form(act, (signup ? input("name", "Full name") : "") + input("email", "Email", "email") + input("password", "Password", "password"), signup ? "Create account" : "Sign in")}${signup ? button("account", "Already registered? Sign in") : button("signup", "Create an account")}`,
   );
 }
+function openModelModal(modelName = "") {
+  const m = modelsState.models.find((x) => x.model === modelName);
+  const inPerM = m ? (m.inputCost * 1e6).toFixed(4).replace(/\.?0+$/, "") : "";
+  const outPerM = m ? (m.outputCost * 1e6).toFixed(4).replace(/\.?0+$/, "") : "";
+  show(
+    m ? "Edit model pricing" : "Add model pricing",
+    form(
+      "models/save",
+      `<label>Model name<input required name="model" value="${esc(m?.model || modelName)}" ${m ? "readonly" : ""}></label>
+       <label>Input cost ($ per 1M tokens)<input required name="inputPerM" type="number" step="any" min="0" value="${inPerM}"></label>
+       <label>Output cost ($ per 1M tokens)<input required name="outputPerM" type="number" step="any" min="0" value="${outPerM}"></label>
+       <label class="toggle"><input type="checkbox" name="locked" ${m?.locked || !m ? "checked" : ""}>Don't update on latest change (lock price)</label>`,
+      "Save model",
+    ),
+  );
+}
 function create(act) {
   show(
     "New " + act,
@@ -662,22 +678,8 @@ document.addEventListener("click", async (e) => {
           : "Unlocked: will update on sync",
       );
     }
-    case "editModel": {
-      const m = modelsState.models.find((x) => x.model === el.dataset.model);
-      const inPerM = m ? (m.inputCost * 1e6).toFixed(4).replace(/\.?0+$/, "") : "";
-      const outPerM = m ? (m.outputCost * 1e6).toFixed(4).replace(/\.?0+$/, "") : "";
-      return show(
-        m ? "Edit model pricing" : "Add model pricing",
-        form(
-          "models/save",
-          `<label>Model name<input required name="model" value="${esc(m?.model || "")}" ${m ? "readonly" : ""}></label>
-           <label>Input cost ($ per 1M tokens)<input required name="inputPerM" type="number" step="any" min="0" value="${inPerM}"></label>
-           <label>Output cost ($ per 1M tokens)<input required name="outputPerM" type="number" step="any" min="0" value="${outPerM}"></label>
-           <label class="toggle"><input type="checkbox" name="locked" ${m?.locked || !m ? "checked" : ""}>Don't update on latest change (lock price)</label>`,
-          "Save model",
-        ),
-      );
-    }
+    case "editModel":
+      return openModelModal(el.dataset.model || "");
     case "close":
       return modal.close();
     case "account":

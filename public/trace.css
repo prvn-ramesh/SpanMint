@@ -498,3 +498,23 @@ dialog.drawer {
   overflow-wrap: anywhere;
   color: light-dark(#7541ae, #bf9aed);
 }
+
+.modelCell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.addPriceBtn {
+  opacity: 0;
+  min-height: 20px !important;
+  padding: 1px 6px !important;
+  font-size: 11px !important;
+  background: var(--panel);
+  color: var(--mint);
+  border: 1px solid var(--line);
+  transition: opacity 0.12s;
+}
+tr:hover .addPriceBtn,
+.addPriceBtn:focus-visible {
+  opacity: 1;
+}

@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { query, one, summarySQL, batchUpsertTraces, isSQLite } from "./db.js";
 import {
   estimateCost,
+  ensureModelPricing,
   getPricingState,
   setAutoPricing,
   refreshPricing,
@@ -109,6 +110,14 @@ async function saveTrace(project, b) {
     );
   const spans = b.spans;
   check(!spans || Array.isArray(spans), "Expected spans array", 400);
+  if (b.cost === undefined && b.model) await ensureModelPricing(b.model);
+  if (spans) {
+    for (const s of spans) {
+      if (s && typeof s === "object" && s.cost === undefined && s.model) {
+        await ensureModelPricing(s.model);
+      }
+    }
+  }
   let spanCostSum = 0;
   const normalizedSpans = spans?.map((s) => {
     if (!s || typeof s !== "object" || s.cost !== undefined) {
